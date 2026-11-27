@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+.orion/
+.orion-tools/
+**/bin/
+**/obj/
+**/node_modules/
+**/dist/
+TestResults/
+.vs/
+*.user
+*.log
+AGENTS.md

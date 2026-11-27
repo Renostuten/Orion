@@ -1,0 +1,18 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    ports:
+      - "127.0.0.1:${ORION_DB_PORT:-5437}:5432"
+    environment:
+      POSTGRES_DB: orion
+      POSTGRES_USER: orion
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run Start-Orion.ps1 or set POSTGRES_PASSWORD}
+    volumes:
+      - orion-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U orion -d orion"]
+      interval: 2s
+      timeout: 4s
+      retries: 20
+volumes:
+  orion-postgres:

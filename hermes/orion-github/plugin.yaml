@@ -1,0 +1,3 @@
+name: orion-github
+version: 1.0.0
+description: Read-only GitHub commit lookup for ORION
