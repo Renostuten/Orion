@@ -5,7 +5,7 @@ namespace Orion.Domain;
 
 public enum Trigger { Manual, Scheduled, Event }
 public enum RunStatus { Queued, Running, Completed, Failed, Cancelled, Interrupted }
-public enum TaskKind { Report, GitHubActivity }
+public enum TaskKind { Report, GitHubActivity, LocalDevelopment }
 
 public record AutomationInput(string? Name, string? Description, string? Instructions, Trigger Trigger,
     string? Cron, string? EventSource, string? EventType, bool Enabled, int TimeoutSeconds, int MaxRetries);

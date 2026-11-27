@@ -1,0 +1,44 @@
+const assert = require('node:assert/strict')
+const path = require('node:path')
+const { chromium } = require(process.env.ORION_PLAYWRIGHT_MODULE ??
+  path.join(__dirname, '../.orion-tools/browser/node_modules/playwright-core'))
+
+async function main() {
+  const base = process.env.ORION_DEVELOPER_SMOKE_URL
+  const run = process.env.ORION_DEVELOPER_SMOKE_RUN
+  assert(base && run && process.env.Orion__DashboardKey)
+  const browser = await chromium.launch({
+    executablePath: path.join(process.env['ProgramFiles(x86)'], 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+  })
+  try {
+    const page = await browser.newPage({ viewport: { width: 1200, height: 800 } })
+    await page.goto(`${base}/#developer/tasks/${run}`)
+    await page.getByLabel('Dashboard key').fill(process.env.Orion__DashboardKey)
+    await page.getByRole('button', { name: 'Sign in' }).click()
+    await page.getByRole('heading', { name: 'Development · ORION' }).waitFor()
+    await page.getByText('Manual Review Required', { exact: true }).first().waitFor()
+    await page.getByText('+ORION_DEVELOPER_SMOKE_02', { exact: false }).first().waitFor()
+    await page.getByText('backend-build · Passed', { exact: true }).waitFor()
+    await page.getByText('frontend-build · Passed', { exact: true }).waitFor()
+    await page.getByText('Record manual review', { exact: true }).click()
+    await page.getByLabel('Review notes').fill('The independently verified patch adds the requested README marker.')
+    await page.getByRole('button', { name: 'Save review' }).click()
+    await page.getByText('Manual review recorded.', { exact: true }).waitFor()
+    await page.reload()
+    await page.getByText('The independently verified patch adds the requested README marker.', { exact: false }).waitFor()
+    await page.getByRole('link', { name: 'Benchmarks', exact: true }).click()
+    await page.getByRole('button', { name: 'Run B01' }).waitFor()
+    assert.equal(await page.getByRole('button', { name: /^Run B0[1-6]$/ }).count(), 6)
+    await page.setViewportSize({ width: 390, height: 844 })
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true)
+    await page.goto(`${base}/#system`)
+    await page.getByText('GPU compute', { exact: true }).waitFor()
+    await page.getByText('VRAM', { exact: true }).waitFor()
+    await page.getByText('System memory', { exact: true }).waitFor()
+    console.log('Authenticated Developer and System dashboard smoke checks passed.')
+  } finally {
+    await browser.close()
+  }
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1 })

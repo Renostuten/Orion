@@ -1,22 +1,24 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { HubConnectionBuilder, LogLevel } from '@microsoft/signalr'
-import { Activity, CalendarClock, Check, ChevronLeft, ChevronRight, ChevronsLeft, CircuitBoard, Clock3,
+import { Activity, CalendarClock, Check, ChevronLeft, ChevronRight, ChevronsLeft, CircuitBoard, Clock3, Code2,
   LayoutDashboard, LogOut, Menu, Orbit, RadioTower, ServerCog, X } from 'lucide-react'
 import { api, ApiError } from './api'
 import { OverviewPage, SystemPage } from './Overview'
 import { ActivityPage, AutomationsPage, EventsPage } from './Workflows'
+import { DeveloperPage } from './Developer'
 
 const nav = [
   { name: 'Overview', path: 'overview', icon: LayoutDashboard, subtitle: 'Track execution activity, scheduled work and service health.' },
   { name: 'Activity', path: 'activity', icon: Activity, subtitle: 'Inspect execution results, timing and logs.' },
   { name: 'Automations', path: 'automations', icon: CircuitBoard, subtitle: 'Create rules, manage triggers and run tasks on demand.' },
   { name: 'Events', path: 'events', icon: RadioTower, subtitle: 'Inspect incoming events and the executions they queued.' },
+  { name: 'Developer', path: 'developer', icon: Code2, subtitle: 'Run local coding tasks and compare benchmark attempts.' },
   { name: 'System', path: 'system', icon: ServerCog, subtitle: 'Monitor your local stack and hardware.' },
 ] as const
 
 function locationState() {
-  const [path, id] = window.location.hash.slice(1).split('/')
-  return { page: nav.find(item => item.path === path) ?? nav[0], id }
+  const [path, id, detail] = window.location.hash.slice(1).split('/')
+  return { page: nav.find(item => item.path === path) ?? nav[0], id, detail }
 }
 
 export const navigate = (path: string, id?: string) => { window.location.hash = id ? `${path}/${id}` : path }
@@ -75,7 +77,7 @@ export function App() {
 
   if (auth === undefined) return <main className="login"><div className="brand"><Orbit /> ORION</div><p>Connecting to ORION…</p></main>
   if (!auth) return <Login onLogin={() => setAuth(true)} connectionError={connectionError} retry={session} />
-  const { page, id } = location
+  const { page, id, detail } = location
   const action = (message: string) => { refresh(); setNotice(message) }
 
   return <div className={`app-shell ${collapsed ? 'sidebar-small' : ''}`}>
@@ -110,6 +112,7 @@ export function App() {
         {page.path === 'activity' && <ActivityPage version={version} selected={id} notify={action}/>}
         {page.path === 'automations' && <AutomationsPage version={version} selected={id} notify={action}/>}
         {page.path === 'events' && <EventsPage version={version} selected={id} notify={action}/>}
+        {page.path === 'developer' && <DeveloperPage version={version} view={id} selected={detail} notify={action}/>}
         {page.path === 'system' && <SystemPage version={version}/>}
       </main>
     </div>

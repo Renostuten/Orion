@@ -1,6 +1,6 @@
 using System.Text.Json;
 using Orion.Domain;
-using Orion.Worker;
+using Orion.Application;
 
 namespace Orion.Tests;
 
@@ -57,10 +57,10 @@ public class DomainTests
         var a = new Automation { Kind = TaskKind.GitHubActivity };
         a.Apply(Input(Trigger.Scheduled), Now);
         var late = Now.AddMonths(2);
-        var scheduled = ExecutionWorker.BuildTask(AutomationExecution.Enqueue(a, Trigger.Scheduled, late, Now));
+        var scheduled = HermesExecutionProvider.BuildTask(AutomationExecution.Enqueue(a, Trigger.Scheduled, late, Now));
         Assert.Equal(new DateOnly(2026, 11, 1), scheduled.ReportMonth);
         Assert.Contains("2026-11-30", scheduled.Input);
-        Assert.Equal(new DateOnly(2026, 12, 1), ExecutionWorker.BuildTask(AutomationExecution.Enqueue(a, Trigger.Manual, Now)).ReportMonth);
+        Assert.Equal(new DateOnly(2026, 12, 1), HermesExecutionProvider.BuildTask(AutomationExecution.Enqueue(a, Trigger.Manual, Now)).ReportMonth);
     }
 
     [Fact]

@@ -14,14 +14,14 @@ public sealed record RunRow(Guid Id, Guid AutomationId, string AutomationName, R
 public sealed class Queries(OrionDb db, TimeProvider clock)
 {
     private static readonly Expression<Func<AutomationExecution, RunRow>> RunProjection = r => new RunRow(
-        r.Id, r.AutomationId, r.AutomationName, r.Status, r.Trigger, r.EventSource, r.EventType, r.QueuedAt, r.StartedAt,
+        r.Id, r.AutomationId!.Value, r.AutomationName, r.Status, r.Trigger, r.EventSource, r.EventType, r.QueuedAt, r.StartedAt,
         r.FinishedAt, r.QueueDurationMs, r.ExecutionDurationMs, r.Attempt > 0 ? r.Attempt - 1 : 0, r.ScheduledFor);
 
     public async Task<object> History(int page, int size, string? search, RunStatus? status, Trigger? trigger, CancellationToken ct)
     {
         page = Math.Clamp(page, 1, 100000);
         size = Math.Clamp(size, 1, 100);
-        var filtered = db.Executions.AsNoTracking();
+        var filtered = db.Executions.AsNoTracking().Where(r => r.AutomationId != null);
         if (status is { } state)
             filtered = filtered.Where(r => r.Status == state);
         if (trigger is { } source)
@@ -41,7 +41,7 @@ public sealed class Queries(OrionDb db, TimeProvider clock)
 
     public async Task<object?> Detail(Guid id, CancellationToken ct)
     {
-        var run = await db.Executions.AsNoTracking().Where(r => r.Id == id).Select(RunProjection).SingleOrDefaultAsync(ct);
+        var run = await db.Executions.AsNoTracking().Where(r => r.Id == id && r.AutomationId != null).Select(RunProjection).SingleOrDefaultAsync(ct);
         if (run is null)
             return null;
         var meta = await db.Executions.AsNoTracking().Where(r => r.Id == id).Select(r => new
@@ -90,12 +90,13 @@ public sealed class Queries(OrionDb db, TimeProvider clock)
 
     public async Task<object> Overview(CancellationToken ct)
     {
-        var counts = await db.Executions.GroupBy(r => r.Status)
+        var automationRuns = db.Executions.Where(r => r.AutomationId != null);
+        var counts = await automationRuns.GroupBy(r => r.Status)
             .Select(g => new { Status = g.Key, Count = g.Count() }).ToDictionaryAsync(x => x.Status, x => x.Count, ct);
         var completed = counts.GetValueOrDefault(RunStatus.Completed);
         var failed = counts.GetValueOrDefault(RunStatus.Failed);
         var settled = completed + failed + counts.GetValueOrDefault(RunStatus.Interrupted);
-        var recent = await db.Executions.AsNoTracking().Where(r => r.Status == RunStatus.Completed)
+        var recent = await automationRuns.AsNoTracking().Where(r => r.Status == RunStatus.Completed)
             .OrderByDescending(r => r.FinishedAt).Take(5).Select(r => new
             {
                 r.Id, r.AutomationName, r.FinishedAt,
@@ -106,7 +107,7 @@ public sealed class Queries(OrionDb db, TimeProvider clock)
         var today = TimeZoneInfo.ConvertTime(clock.GetUtcNow(), OrionTime.Sydney).Date;
         var start = DateTime.SpecifyKind(today.AddDays(-13), DateTimeKind.Unspecified);
         var since = TimeZoneInfo.ConvertTimeToUtc(start, OrionTime.Sydney);
-        var activity = await db.Executions.Where(r => r.QueuedAt >= since)
+        var activity = await automationRuns.Where(r => r.QueuedAt >= since)
             .GroupBy(r => new { Day = TimeZoneInfo.ConvertTimeBySystemTimeZoneId(r.QueuedAt.UtcDateTime, "Australia/Sydney").Date, r.Status })
             .Select(g => new { g.Key.Day, g.Key.Status, Count = g.Count() }).ToListAsync(ct);
         var chart = Enumerable.Range(0, 14).Select(offset => start.AddDays(offset)).Select(day => new

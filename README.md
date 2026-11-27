@@ -1,6 +1,6 @@
 # ORION
 
-ORION runs private personal automations through the existing Hermes Agent and Ollama installation. The dashboard tracks queued work, completed reports, events, schedules and local service health.
+ORION runs private personal automations through Hermes Agent and isolated local coding tasks through Ollama. The dashboard tracks reports, events, schedules, developer executions, benchmark attempts and local service health.
 
 ## Start on Windows
 
@@ -19,8 +19,18 @@ Use `.env.example` to see configurable ports, keys and the model. The normal sta
 - **Automations → GitHub Activity Monitor → Run now** reports on the current month. The recurring schedule runs at 9:00 am on the first of each month in Australia/Sydney and reports on the previous completed month.
 - **Events → Send test event** sends `orion.local/test`, matches the seeded Local Event Check and runs it through Hermes. The inspector shows the saved JSON and links to the resulting run.
 - **Activity** shows results and progress logs. **System** shows connection checks, loaded models, the worker, uptime and available Windows/NVIDIA telemetry.
+- **Developer** runs coding tasks from approved local Git commits and evaluates benchmark attempts in separate Linux containers.
 
 GitHub commit search covers indexed default-branch commits visible to the authenticated account. It has limits around other branches, indexing, identity matching and search-date interpretation. The report includes those limits. [GitHub commit search documentation](https://docs.github.com/en/search-github/searching-on-github/searching-commits)
+
+## Run the first benchmark
+
+1. Start Docker Desktop in Linux-container mode and Ollama. Check that `ollama list` shows `qwen3.5:9b`. Install it with `ollama pull qwen3.5:9b` if needed.
+2. From this repository, run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Prepare-OrionDeveloper.ps1`. This is the online dependency setup step.
+3. Add `Developer__Enabled=true` to the ignored local `.env`. Start or restart ORION normally. The startup script approves this ORION repository when enabled, and custom approvals can be configured explicitly.
+4. Sign in and open **Developer → Benchmarks**. Select `qwen3.5:9b` and choose **Run B01**. Open the attempt to see its progress, changed files, patch and independent verification.
+
+See [Local development and benchmarks](docs/developer.md) for the runner design, model and repository configuration, isolation, reproducibility and result meanings.
 
 ## Build and test
 
@@ -40,6 +50,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-OrionSmok
 ```
 
 The live smoke test creates a GitHub run plus a local test event and checks the persisted results. Its executions appear in Activity.
+
+The optional `scripts/Test-OrionDeveloperSmoke.ps1` uses the prepared images and installed Qwen model to run a small README edit in a disposable snapshot. It starts a separate ORION process and PostgreSQL container and exercises the authenticated Developer API, patch capture and independent verification. After building Vite, add `-VerifyDashboard` to check the results and manual review in Edge. This option uses Playwright Core from `.orion-tools/browser/node_modules` or the module path in `ORION_PLAYWRIGHT_MODULE`.
 
 ## Local and remote access
 

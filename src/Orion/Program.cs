@@ -48,18 +48,34 @@ builder.Services.AddSingleton<WorkerState>();
 builder.Services.AddSingleton<GitHubTicket>();
 builder.Services.AddScoped<AutomationService>();
 builder.Services.AddScoped<Queries>();
+builder.Services.AddScoped<DeveloperQueries>();
+builder.Services.AddScoped<DevelopmentService>();
+builder.Services.AddSingleton<DevelopmentCatalog>();
+builder.Services.AddSingleton<IDevelopmentSandbox, DockerDevelopmentSandbox>();
+builder.Services.AddSingleton<IDevelopmentEnvironment>(services => services.GetRequiredService<IDevelopmentSandbox>());
+builder.Services.AddSingleton<IDevelopmentInference, OllamaDevelopment>();
+builder.Services.AddSingleton<ILocalModels>(services => services.GetRequiredService<IDevelopmentInference>());
+builder.Services.AddSingleton<IExecutionProvider, HermesExecutionProvider>();
+builder.Services.AddSingleton<IExecutionProvider, LocalDevelopmentProvider>();
 builder.Services.AddScoped<SystemStatus>();
 builder.Services.AddSingleton<IUpdates, LiveUpdates>();
 builder.Services.AddHostedService<ExecutionWorker>();
 builder.Services.AddHttpClient<IHermes, HermesClient>(client => HermesClient.Configure(client, config))
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
-builder.Services.AddHttpClient("ollama", client =>
+ConfigureOllama("ollama", Timeout.InfiniteTimeSpan);
+ConfigureOllama("ollama-developer", Timeout.InfiniteTimeSpan);
+void ConfigureOllama(string name, TimeSpan timeout)
 {
-    var endpoint = new Uri(config["Ollama:BaseUrl"] ?? "http://127.0.0.1:11434/");
-    if (!endpoint.IsLoopback || endpoint.Scheme is not ("http" or "https") || endpoint.AbsolutePath != "/")
-        throw new InvalidOperationException("Ollama:BaseUrl must be a loopback HTTP(S) origin.");
-    client.BaseAddress = endpoint;
-}).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
+    builder.Services.AddHttpClient(name, client =>
+    {
+        var endpoint = new Uri(config["Ollama:BaseUrl"] ?? "http://127.0.0.1:11434/");
+        if (!endpoint.IsLoopback || endpoint.Scheme is not ("http" or "https") || endpoint.AbsolutePath != "/" ||
+            !string.IsNullOrEmpty(endpoint.UserInfo) || !string.IsNullOrEmpty(endpoint.Query) || !string.IsNullOrEmpty(endpoint.Fragment))
+            throw new InvalidOperationException("Ollama:BaseUrl must be a loopback HTTP(S) origin.");
+        client.BaseAddress = endpoint;
+        client.Timeout = timeout;
+    }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
+}
 builder.Services.AddSignalR();
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme).AddCookie(options =>
 {
@@ -157,6 +173,7 @@ app.MapPost("/api/events/ingest", async (HttpContext ctx, AutomationService serv
 }).RequireRateLimiting("events");
 
 var api = app.MapGroup("/api").RequireAuthorization();
+api.MapDeveloper();
 api.MapGet("/overview", (Queries q, CancellationToken ct) => q.Overview(ct));
 api.MapGet("/system", (SystemStatus system, CancellationToken ct) => system.Read(ct));
 api.MapGet("/automations", (Queries q, CancellationToken ct) => q.Automations(ct));

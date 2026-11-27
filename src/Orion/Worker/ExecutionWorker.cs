@@ -12,7 +12,7 @@ public sealed class WorkerState(TimeProvider clock)
     public volatile string Status = "Starting";
 }
 
-public sealed class ExecutionWorker(IServiceScopeFactory scopes, IHermes hermes, IUpdates updates,
+public sealed class ExecutionWorker(IServiceScopeFactory scopes, IEnumerable<IExecutionProvider> providers, IUpdates updates,
     TimeProvider clock, WorkerState state, IConfiguration config, ILogger<ExecutionWorker> logger) : BackgroundService
 {
     protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
@@ -43,7 +43,7 @@ public sealed class ExecutionWorker(IServiceScopeFactory scopes, IHermes hermes,
             await ping.ExecuteScalarAsync(ct);
             if (!await CheckRemote(ct))
             {
-                state.Status = "Paused · previous Hermes run unsettled";
+                state.Status = "Paused · previous execution unsettled";
                 await Task.Delay(TimeSpan.FromSeconds(5), ct);
                 continue;
             }
@@ -101,16 +101,20 @@ public sealed class ExecutionWorker(IServiceScopeFactory scopes, IHermes hermes,
     {
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<OrionDb>();
-        var pending = await db.Executions.AsNoTracking().FirstOrDefaultAsync(r => r.RemoteUnsettled, ct);
-        if (pending is null)
-            return true;
-        if (!await Stop(pending, ct))
-            return false;
-        await Change(pending.Id, (r, service) =>
+        var pending = await db.Executions.AsNoTracking().Where(r => r.RemoteUnsettled)
+            .OrderBy(r => r.AdmissionAt).ToArrayAsync(ct);
+        foreach (var run in pending)
         {
-            r.SettleRemote();
-            service.Log(r.Id, "Hermes confirmed the previous run has ended.");
-        }, ct);
+            var provider = Provider(run);
+            await provider.RecoverArtifacts(run, progress => PersistProgress(run.Id, progress), ct);
+            if (!await Stop(provider, run, ct))
+                return false;
+            await Change(run.Id, (r, service) =>
+            {
+                r.SettleRemote();
+                service.Log(r.Id, "The execution provider confirmed the previous run has ended.");
+            }, ct);
+        }
         return true;
     }
 
@@ -140,10 +144,10 @@ public sealed class ExecutionWorker(IServiceScopeFactory scopes, IHermes hermes,
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(run.TimeoutSeconds));
         using var registration = timeout.Token.Register(deadline.Cancel);
         var monitor = WatchCancellation(run.Id, deadline);
+        var provider = Provider(run);
         try
         {
-            var task = BuildTask(run);
-            var result = await hermes.Run(task, () => Change(run.Id, (r, _) =>
+            var result = await provider.Run(run, () => Change(run.Id, (r, _) =>
             {
                 if (r.CancelRequested)
                     throw new OperationCanceledException();
@@ -151,36 +155,49 @@ public sealed class ExecutionWorker(IServiceScopeFactory scopes, IHermes hermes,
                 run.BeginAdmission(r.AdmissionAt!.Value);
             }, deadline.Token), progress => Change(run.Id, (r, service) =>
             {
-                if (progress.RunId is { } id)
+                if (progress.RemoteId is { } id)
                 {
                     r.RecordRemote(id);
                     run.RecordRemote(id);
                 }
                 if (progress.Message is { } message)
                     service.Log(r.Id, message);
+                if (r.Kind == TaskKind.LocalDevelopment)
+                    r.RecordDevelopment(progress.Phase, progress.Result, progress.Summary);
             }, CancellationToken.None), deadline.Token);
+            if (run.Kind == TaskKind.LocalDevelopment)
+                deadline.Token.ThrowIfCancellationRequested();
             await Change(run.Id, (r, service) =>
             {
                 r.SettleRemote();
-                r.Complete(clock.GetUtcNow(), result.Output, result.Model, result.Usage);
-                service.Log(r.Id, "Execution completed.");
+                if (r.CancelRequested && r.Kind == TaskKind.LocalDevelopment)
+                    r.Finish(RunStatus.Cancelled, clock.GetUtcNow(), "Execution cancelled.");
+                else if (result.Successful)
+                    r.Complete(clock.GetUtcNow(), result.Output, result.Model, result.Usage);
+                else
+                    r.Finish(RunStatus.Failed, clock.GetUtcNow(), result.Error);
+                service.Log(r.Id, result.Error ?? $"Execution {r.Status.ToString().ToLowerInvariant()}.");
             }, CancellationToken.None);
         }
         catch (Exception ex)
         {
-            var settled = !run.RemoteUnsettled || ex is HermesFailure { Settled: true } || await Stop(run, CancellationToken.None);
+            var settled = !run.RemoteUnsettled || ex is HermesFailure { Settled: true } || await Stop(provider, run, CancellationToken.None);
             await Change(run.Id, (r, service) =>
             {
                 if (settled)
                     r.SettleRemote();
                 var message = ex switch
                 {
-                    HermesFailure failure => failure.Message,
                     OperationCanceledException when host.IsCancellationRequested => "ORION shut down during execution.",
                     OperationCanceledException when r.CancelRequested => "Execution cancelled.",
                     OperationCanceledException when timeout.IsCancellationRequested => "Execution exceeded its timeout.",
                     OperationCanceledException => "Execution was interrupted after ORION lost access to its cancellation state.",
-                    _ => "The Hermes connection or execution failed."
+                    _ when r.Kind == TaskKind.LocalDevelopment && host.IsCancellationRequested => "ORION shut down during execution.",
+                    _ when r.Kind == TaskKind.LocalDevelopment && r.CancelRequested => "Execution cancelled.",
+                    _ when r.Kind == TaskKind.LocalDevelopment && timeout.IsCancellationRequested => "Execution exceeded its timeout.",
+                    HermesFailure failure => failure.Message,
+                    DevelopmentFailure failure => failure.Message,
+                    _ => "The execution provider failed."
                 };
                 var now = clock.GetUtcNow();
                 if (!host.IsCancellationRequested && ex is HermesFailure { Retryable: true } && r.Retry(now, message))
@@ -194,7 +211,7 @@ public sealed class ExecutionWorker(IServiceScopeFactory scopes, IHermes hermes,
                 r.Finish(status, now, message);
                 service.Log(r.Id, message, "warn");
                 if (!settled)
-                    service.Log(r.Id, "Queue paused until the previous Hermes run is confirmed stopped.", "warn");
+                    service.Log(r.Id, "Queue paused until the previous run is confirmed stopped.", "warn");
             }, CancellationToken.None);
         }
         finally
@@ -202,17 +219,6 @@ public sealed class ExecutionWorker(IServiceScopeFactory scopes, IHermes hermes,
             await deadline.CancelAsync();
             await monitor;
         }
-    }
-
-    public static HermesTask BuildTask(AutomationExecution run)
-    {
-        var text = run.Instructions + "\n\nOnly produce a report. Do not perform external writes.";
-        if (run.Trigger == Trigger.Event)
-            text += $"\nTrigger metadata: source {run.EventSource}, type {run.EventType}.";
-        if (run.Kind != TaskKind.GitHubActivity)
-            return new(text, null);
-        var (start, end) = OrionTime.ReportPeriod(run.ScheduledFor ?? run.QueuedAt, run.Trigger == Trigger.Scheduled);
-        return new(text + $"\nFor this execution use {start:yyyy-MM-dd} through {end:yyyy-MM-dd} (Australia/Sydney) as the reporting period. Use the GitHub activity tool as the data source.", start);
     }
 
     private async Task WatchCancellation(Guid id, CancellationTokenSource deadline)
@@ -236,11 +242,24 @@ public sealed class ExecutionWorker(IServiceScopeFactory scopes, IHermes hermes,
         }
     }
 
-    private async Task<bool> Stop(AutomationExecution run, CancellationToken ct)
+    private IExecutionProvider Provider(AutomationExecution run) => providers.Single(p => p.Handles(run.Kind));
+
+    private Task PersistProgress(Guid id, ProviderProgress progress) => Change(id, (r, service) =>
     {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(TimeSpan.FromSeconds(8));
-        return await hermes.Stop(run.RemoteRunId, run.AdmissionAt!.Value, deadline.Token);
+        if (r.Kind == TaskKind.LocalDevelopment)
+            r.RecordDevelopment(progress.Phase, progress.Result, progress.Summary);
+        if (progress.Message is { } message)
+            service.Log(id, message);
+    }, CancellationToken.None);
+
+    private async Task<bool> Stop(IExecutionProvider provider, AutomationExecution run, CancellationToken ct)
+    {
+        try { return await provider.Stop(run, ct); }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            logger.LogWarning("Execution settlement could not be confirmed ({ExceptionType}).", ex.GetType().Name);
+            return false;
+        }
     }
 
     private async Task Change(Guid id, Action<AutomationExecution, AutomationService> change, CancellationToken ct)

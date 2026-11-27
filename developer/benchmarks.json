@@ -1,0 +1,52 @@
+{
+  "version": "1",
+  "repository": "orion",
+  "commit": "efcbb54ba45df15eb33cbd083be18bb7b95828ab",
+  "contextLength": 65536,
+  "resources": { "cpus": 4, "memoryMiB": 6144, "workspaceMiB": 512, "pids": 256, "turns": 48, "outputTokens": 4096 },
+  "verification": ["backend-build", "baseline-tests", "candidate-tests", "frontend-build", "functional"],
+  "tasks": [
+    {
+      "id": "B01", "name": "Automation validation tests", "difficulty": "Easy", "timeoutSeconds": 1800,
+      "description": "Add meaningful xUnit coverage for missing automation validation edge cases.",
+      "instructions": "Inspect the existing automation validation rules and add xUnit tests for genuinely missing edge cases. Keep production validation and existing tests intact. All existing and new tests must pass.",
+      "acceptance": ["Use the existing xUnit conventions and avoid duplicate assertions.", "Cover at least two different missing edge cases in automation validation.", "Keep all existing tests and production behavior intact."],
+      "expected": "The expanded test suite passes on the baseline implementation and detects otherwise uncovered validation regressions."
+    },
+    {
+      "id": "B02", "name": "Execution history date filter", "difficulty": "Easy", "timeoutSeconds": 1800,
+      "description": "Filter Activity history by optional Sydney calendar dates.",
+      "instructions": "Add optional startDate and endDate query parameters (YYYY-MM-DD) to GET /api/executions and matching Activity page controls. Use inclusive Australia/Sydney calendar days. Support either bound on its own. Return HTTP 400 for reversed or malformed ranges. Preserve pagination, status, trigger and search. Add backend regression tests.",
+      "acceptance": ["Each bound works independently and together across Sydney daylight saving transitions.", "Reversed and malformed ranges are rejected.", "Other filters and pagination continue to work.", "The Activity UI exposes both fields and backend regression tests cover the new behavior."],
+      "expected": "The endpoint returns the expected history subset for seeded executions around Sydney midnight."
+    },
+    {
+      "id": "B03", "name": "CSV execution history export", "difficulty": "Medium", "timeoutSeconds": 2400,
+      "description": "Export a filtered execution history CSV.",
+      "instructions": "Add authenticated GET /api/executions/export with the same status, trigger and search filters as history and an Activity export control. Export all filtered rows with a CSV header including automationName and useful execution metadata. Correctly escape quotes, commas and line breaks and neutralize spreadsheet formulas in textual cells. Add automated tests.",
+      "acceptance": ["The export respects active filters and requires dashboard authentication.", "CSV cells round-trip quotes, commas and newlines.", "Potential formulas are neutralized.", "The UI exports the active filters and automated tests cover the feature."],
+      "expected": "An authenticated download can be parsed as CSV, preserves safe text, and contains only the seeded matching executions."
+    },
+    {
+      "id": "B04", "name": "Execution duration analytics", "difficulty": "Medium", "timeoutSeconds": 2400,
+      "description": "Show performance statistics and a historical duration chart from persisted executions.",
+      "instructions": "Extend GET /api/overview with durationAnalytics containing count, averageMs, medianMs, p95Ms and history. Use only completed executions with a recorded duration. Use nearest-rank p95, average the middle pair for an even median, and return null for empty statistics. Include a meaningful Sydney-day historical duration chart in the UI and add tests.",
+      "acceptance": ["Statistics are computed from actual completed executions.", "Non-completed records are excluded and empty data is clear.", "The historical chart shows real execution duration data.", "Tests cover calculations."],
+      "expected": "Seeded durations produce known exact statistics and chronological history; an empty dataset yields null statistics."
+    },
+    {
+      "id": "B05", "name": "Notification service", "difficulty": "Hard", "timeoutSeconds": 3600,
+      "description": "Persist in-app completion and failure notifications with configurable preferences.",
+      "instructions": "Implement a reusable notification service, in-app delivery, migration, durable history and completion/failure preferences. Expose authenticated GET and PUT /api/notifications/preferences with completionEnabled and failureEnabled booleans, and GET /api/notifications returning records with executionId, outcome (Completed or Failed), and deliveryStatus (Delivered or Failed), either as an array or under items. Record delivery failures without altering the execution outcome. Deduplicate by execution and outcome. Add tests. No external services or credentials.",
+      "acceptance": ["Preferences and delivery history are persisted.", "Completion and failure notifications honor preferences.", "Repeated delivery attempts cannot create duplicate outcome records.", "Delivery errors preserve the execution result.", "In-app channel, migration and tests are present."],
+      "expected": "Real queued reporting executions generate persisted in-app notifications according to saved preferences."
+    },
+    {
+      "id": "B06", "name": "Configurable execution data retention", "difficulty": "Hard", "timeoutSeconds": 3600,
+      "description": "Preview and clean up expired execution history with protections for unsettled work.",
+      "instructions": "Add disabled-by-default execution retention with an authenticated GET and PUT /api/retention accepting enabled and retentionDays. Expose GET /api/retention/preview returning affectedCount and POST /api/retention/run to queue bounded background cleanup. Expire terminal executions older than the cutoff, preserve queued/running and interrupted executions with unsettled remote activity, keep referential integrity and log cleanup. Add tests for boundary conditions and protected executions.",
+      "acceptance": ["Retention defaults to disabled and persists owner settings.", "Preview is read-only and reports eligible old records.", "Cleanup is bounded and excludes queued, running, unsettled interrupted and recent executions.", "Dependent data remains consistent and cleanup is logged.", "Tests cover the cutoff and protected runs."],
+      "expected": "Against an isolated seeded database, cleanup removes eligible old executions and preserves recent and protected work."
+    }
+  ]
+}

@@ -3,7 +3,7 @@ namespace Orion.Domain;
 public sealed class AutomationExecution
 {
     public Guid Id { get; init; } = Guid.NewGuid();
-    public Guid AutomationId { get; init; }
+    public Guid? AutomationId { get; init; }
     public Guid? IncomingEventId { get; init; }
     public string AutomationName { get; init; } = "";
     public string Instructions { get; init; } = "";
@@ -30,6 +30,30 @@ public sealed class AutomationExecution
     public DateTimeOffset? AdmissionAt { get; private set; }
     public bool RemoteUnsettled { get; private set; }
     public bool CancelRequested { get; private set; }
+    public string? DeveloperSpec { get; init; }
+    public string? DeveloperResult { get; private set; }
+    public string? DeveloperSummary { get; private set; }
+    public string? DeveloperPhase { get; private set; }
+    public string? BenchmarkId { get; init; }
+    public Guid? DeveloperBatchId { get; init; }
+
+    public static AutomationExecution Develop(string name, string instructions, string spec, int timeoutSeconds, DateTimeOffset now,
+        string? benchmarkId = null, Guid? batchId = null) => new()
+    {
+        AutomationName = name, Instructions = instructions, Kind = TaskKind.LocalDevelopment, Trigger = Trigger.Manual,
+        DeveloperSpec = spec, DeveloperPhase = "Queued", QueuedAt = now, AvailableAt = now, TimeoutSeconds = timeoutSeconds,
+        BenchmarkId = benchmarkId, DeveloperBatchId = batchId
+    };
+
+    public void RecordDevelopment(string? phase, string? result, string? summary)
+    {
+        if (phase is not null)
+            DeveloperPhase = phase;
+        if (result is not null)
+            DeveloperResult = result;
+        if (summary is not null)
+            DeveloperSummary = summary;
+    }
 
     public static AutomationExecution Enqueue(Automation a, Trigger trigger, DateTimeOffset now,
         DateTimeOffset? due = null, IncomingEvent? incoming = null) => new()
@@ -105,6 +129,8 @@ public sealed class AutomationExecution
         Status = status;
         Error = error;
         FinishedAt = now;
+        if (Kind == TaskKind.LocalDevelopment)
+            DeveloperPhase = status.ToString();
     }
 
     private void RecordDuration(DateTimeOffset now)

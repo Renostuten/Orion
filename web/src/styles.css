@@ -138,6 +138,27 @@ pre { color: #abcdf4; font-family: "Cascadia Mono", Consolas, monospace; }
 .card-actions { margin-top: 12px; display: flex; gap: 7px; align-items: center; }.card-actions .icon-button { margin-left: auto; }
 .automation-form { padding: 4px 20px 20px; display: grid; gap: 15px; }
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px; }
+.developer-tabs, .developer-actions { display: flex; align-items: end; gap: 10px; flex-wrap: wrap; }
+.developer-actions .field { flex: 1 1 240px; }
+.developer-benchmarks { display: grid; gap: 10px; }
+.developer-benchmarks article { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; border: 1px solid #263750; border-radius: 10px; padding: 12px; }
+.developer-benchmarks h3 { margin: 0 0 3px; font-size: 14px; }
+.developer-benchmarks p, .developer-detail p { margin: 4px 0; color: #a9b9cf; font-size: 13px; }
+.developer-task-actions { display: flex; align-items: center; gap: 10px; color: #a9b9cf; font-size: 13px; flex-wrap: wrap; }
+.developer-detail { min-width: 0; }
+.developer-detail details, .developer-benchmarks details { min-width: 0; font-size: 13px; }
+.developer-detail summary, .developer-benchmarks summary { cursor: pointer; padding: 4px 0; }
+.developer-detail pre { max-height: 360px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #101923; padding: 10px; border-radius: 8px; margin: 6px 0; }
+.developer-metadata { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(235px, 100%), 1fr)); gap: 10px 14px; margin: 0; font-size: 13px; }
+.developer-metadata dt, .developer-logs time { color: #a9b9cf; font-size: 12px; }
+.developer-metadata dd { margin: 4px 0 0; overflow-wrap: anywhere; }
+.developer-logs { list-style: none; padding: 0; }
+.developer-check { margin-left: 12px; }
+.developer-review { display: grid; gap: 10px; max-width: 480px; margin: 6px 0; }
+.badge-passed { color: var(--mint); background: #16342f; border-color: #245145; }
+.badge-partially-passed, .badge-manual-review-required { color: var(--amber); background: #382e24; border-color: #5a4630; }
+.badge-timed-out, .badge-infrastructure-error { color: var(--rose); background: #3a2432; border-color: #60364a; }
+@media (max-width: 560px) { .developer-benchmarks article { grid-template-columns: 1fr; } }
 .field { display: grid; gap: 6px; font-size: 13px; font-weight: 620; }.field small { font-weight: 400; }
 .checkbox { display: flex; align-items: center; gap: 8px; color: #cbd9ea; font-size: 13px; }.checkbox input { accent-color: var(--blue); width: 16px; height: 16px; }
 .hardware { padding: 3px 20px 20px; color: var(--blue); }.meter { margin-top: 12px; }.meter > div { display: flex; gap: 10px; justify-content: space-between; color: #dfecff; font-size: 13px; }.meter small { display: block; margin-top: 3px; }

@@ -79,8 +79,10 @@ export function SystemPage({ version }: { version: number }) {
           : <Empty>{data?.ollama.connected ? 'Ollama has no model loaded.' : 'Model information unavailable.'}</Empty>}
       </Panel>
       <Panel title="Hardware" subtitle="Host telemetry">
-        <div className="hardware"><Gauge size={18}/><Meter name={data?.gpu?.name ?? 'GPU'} value={data?.gpu?.utilization}
-          detail={data?.gpu?.usedMiB != null && data.gpu.totalMiB != null ? `${data.gpu.usedMiB} / ${data.gpu.totalMiB} MiB VRAM` : undefined}/>
+        <div className="hardware"><Gauge size={18}/><strong>{data?.gpu?.name ?? 'GPU unavailable'}</strong>
+          <Meter name="GPU compute" value={data?.gpu?.utilization}/>
+          <Meter name="VRAM" value={data?.gpu?.vramUtilization}
+            detail={data?.gpu ? `${vram(data.gpu.usedMiB)} used / ${vram(data.gpu.totalMiB)} total` : undefined}/>
           <Meter name="System memory" value={data?.memory?.utilization}
             detail={data?.memory ? `${gib(data.memory.usedBytes)} / ${gib(data.memory.totalBytes)}` : undefined}/></div>
       </Panel>
@@ -88,8 +90,11 @@ export function SystemPage({ version }: { version: number }) {
   </div>
 }
 
+const vram = (mib: number | null) => mib == null ? 'Unavailable' : `${(mib / 1024).toFixed(2)} GiB`
+
 function Meter({ name, value, detail }: { name: string; value?: number | null; detail?: string }) {
-  return <div className="meter"><div><strong>{name}</strong><span>{value == null ? 'Unavailable' : `${value}%`}</span></div>
-    {value != null && <progress value={value} max={100} aria-label={name}/>}
+  const reading = value != null && Number.isFinite(value) && value >= 0 && value <= 100 ? value : null
+  return <div className="meter"><div><strong>{name}</strong><span>{reading == null ? 'Unavailable' : `${reading.toLocaleString('en-AU', { maximumFractionDigits: 1 })}%`}</span></div>
+    {reading != null && <progress value={reading} max={100} aria-label={name}/>}
     {detail && <small>{detail}</small>}</div>
 }

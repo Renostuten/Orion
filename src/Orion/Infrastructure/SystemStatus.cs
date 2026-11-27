@@ -47,7 +47,7 @@ public sealed class SystemStatus(IHttpClientFactory clients, IHermes hermes, Wor
         }
     }
 
-    private static async Task<object?> Gpu(CancellationToken ct)
+    public static async Task<GpuReading?> Gpu(CancellationToken ct)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(3));
@@ -68,16 +68,30 @@ public sealed class SystemStatus(IHttpClientFactory clients, IHermes hermes, Wor
             });
             var output = await process.StandardOutput.ReadToEndAsync(deadline.Token);
             await process.WaitForExitAsync(deadline.Token);
-            var parts = output.Split('\n')[0].Split(',', StringSplitOptions.TrimEntries);
-            if (process.ExitCode != 0 || parts.Length != 4)
-                return null;
-            return new { name = parts[0], utilization = Number(parts[1]), usedMiB = Number(parts[2]), totalMiB = Number(parts[3]) };
+            return process.ExitCode == 0 ? ParseGpu(output) : null;
         }
         catch (Exception ex) when (!ct.IsCancellationRequested &&
             ex is System.ComponentModel.Win32Exception or InvalidOperationException or OperationCanceledException)
         {
             return null;
         }
+
+    }
+
+    public static GpuReading? ParseGpu(string output)
+    {
+        var parts = output.Split('\n', 2)[0].Split(',', StringSplitOptions.TrimEntries);
+        if (parts.Length != 4 || string.IsNullOrWhiteSpace(parts[0]))
+            return null;
+        var compute = Number(parts[1]);
+        var used = Number(parts[2]);
+        var total = Number(parts[3]);
+        if (total <= 0)
+            total = null;
+        if (used < 0 || used > total)
+            used = null;
+        return new(parts[0], compute is >= 0 and <= 100 ? compute : null, used, total,
+            used is { } u && total is { } t ? 100d * u / t : null);
 
         static int? Number(string text) => int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ? value : null;
     }
@@ -92,6 +106,14 @@ public sealed class SystemStatus(IHttpClientFactory clients, IHermes hermes, Wor
             : null;
     }
 
+    public static long? TotalPhysicalMemory()
+    {
+        if (!OperatingSystem.IsWindows())
+            return null;
+        var status = new MemoryStatus { Length = (uint)Marshal.SizeOf<MemoryStatus>() };
+        return GlobalMemoryStatusEx(ref status) && status.TotalPhysical <= long.MaxValue ? (long)status.TotalPhysical : null;
+    }
+
     [DllImport("kernel32.dll")]
     private static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
 
@@ -102,3 +124,5 @@ public sealed class SystemStatus(IHttpClientFactory clients, IHermes hermes, Wor
         public ulong TotalPhysical, AvailablePhysical, TotalPageFile, AvailablePageFile, TotalVirtual, AvailableVirtual, AvailableExtendedVirtual;
     }
 }
+
+public sealed record GpuReading(string Name, int? Utilization, int? UsedMiB, int? TotalMiB, double? VramUtilization);

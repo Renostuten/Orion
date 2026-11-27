@@ -94,7 +94,7 @@ namespace Orion.Infrastructure.Migrations
                     b.Property<int>("Attempt")
                         .HasColumnType("integer");
 
-                    b.Property<Guid>("AutomationId")
+                    b.Property<Guid?>("AutomationId")
                         .HasColumnType("uuid");
 
                     b.Property<string>("AutomationName")
@@ -104,8 +104,26 @@ namespace Orion.Infrastructure.Migrations
                     b.Property<DateTimeOffset>("AvailableAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<string>("BenchmarkId")
+                        .HasColumnType("text");
+
                     b.Property<bool>("CancelRequested")
                         .HasColumnType("boolean");
+
+                    b.Property<Guid?>("DeveloperBatchId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("DeveloperPhase")
+                        .HasColumnType("text");
+
+                    b.Property<string>("DeveloperResult")
+                        .HasColumnType("jsonb");
+
+                    b.Property<string>("DeveloperSpec")
+                        .HasColumnType("jsonb");
+
+                    b.Property<string>("DeveloperSummary")
+                        .HasColumnType("jsonb");
 
                     b.Property<string>("Error")
                         .HasColumnType("text");
@@ -173,17 +191,24 @@ namespace Orion.Infrastructure.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("DeveloperBatchId");
+
                     b.HasIndex("QueuedAt");
 
                     b.HasIndex("AutomationId", "ScheduledFor")
                         .IsUnique();
+
+                    b.HasIndex("BenchmarkId", "QueuedAt");
 
                     b.HasIndex("IncomingEventId", "AutomationId")
                         .IsUnique();
 
                     b.HasIndex("Status", "AvailableAt");
 
-                    b.ToTable("Executions");
+                    b.ToTable("Executions", t =>
+                        {
+                            t.HasCheckConstraint("CK_Executions_Owner", "(\"Kind\" = 2 AND \"AutomationId\" IS NULL AND \"DeveloperSpec\" IS NOT NULL) OR (\"Kind\" <> 2 AND \"AutomationId\" IS NOT NULL AND \"DeveloperSpec\" IS NULL)");
+                        });
                 });
 
             modelBuilder.Entity("Orion.Domain.ExecutionLog", b =>
@@ -259,8 +284,7 @@ namespace Orion.Infrastructure.Migrations
                     b.HasOne("Orion.Domain.Automation", null)
                         .WithMany()
                         .HasForeignKey("AutomationId")
-                        .OnDelete(DeleteBehavior.Restrict)
-                        .IsRequired();
+                        .OnDelete(DeleteBehavior.Restrict);
 
                     b.HasOne("Orion.Domain.IncomingEvent", null)
                         .WithMany()

@@ -43,6 +43,11 @@ $env:Orion__Frontend = Join-Path $OrionRoot 'web\dist'
 $env:Orion__ToolReceipts = Join-Path $OrionRuntime 'receipts'
 $env:Orion__DataProtection = Join-Path $OrionRuntime 'data-protection'
 $env:Hermes__Model = $env:ORION_MODEL
+if ($env:Developer__Enabled -eq 'true' -and -not $env:Developer__Repositories__0__Id) {
+    $env:Developer__Repositories__0__Id = 'orion'
+    $env:Developer__Repositories__0__Name = 'ORION'
+    $env:Developer__Repositories__0__Path = $OrionRoot
+}
 $env:DOTNET_NOLOGO = '1'
 if (-not $env:NODE_USE_SYSTEM_CA) { $env:NODE_USE_SYSTEM_CA = '1' }
 if (Test-Path -LiteralPath (Join-Path $OrionRoot '.orion-tools\nuget')) {

@@ -37,7 +37,7 @@ export type System = {
   backend: boolean; hermes: { connected: boolean; restricted: boolean; detail: string };
   ollama: { connected: boolean; version?: string; models: { name: string; contextLength: number | null; vramBytes: number | null }[] };
   worker: string; uptimeSeconds: number;
-  gpu: { name: string; utilization: number | null; usedMiB: number | null; totalMiB: number | null } | null;
+  gpu: { name: string; utilization: number | null; usedMiB: number | null; totalMiB: number | null; vramUtilization: number | null } | null;
   memory: { utilization: number; usedBytes: number; totalBytes: number } | null;
 }
 

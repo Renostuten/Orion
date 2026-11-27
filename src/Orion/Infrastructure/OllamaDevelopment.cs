@@ -1,0 +1,127 @@
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using Orion.Application;
+
+namespace Orion.Infrastructure;
+
+public sealed record InferenceTurn(JsonElement Message, long? InputTokens, long? OutputTokens, long? GenerationNs);
+
+public interface IDevelopmentInference : ILocalModels
+{
+    Task<string?> Version(CancellationToken ct);
+    Task<int?> LoadedContext(string model, CancellationToken ct);
+    Task<InferenceTurn> Chat(DevelopmentSpec spec, IReadOnlyList<JsonElement> messages, CancellationToken ct);
+}
+
+public sealed class OllamaDevelopment(IHttpClientFactory clients) : IDevelopmentInference
+{
+    private static readonly object[] Tools =
+    [
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "shell",
+                description = "Run a POSIX shell command in the disposable repository. Inspect, edit, build and test here. Output is bounded. No network or host files.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new { command = new { type = "string", description = "Command relative to the repository root." } },
+                    required = new[] { "command" }
+                }
+            }
+        }
+    ];
+
+    public async Task<IReadOnlyList<LocalModel>> List(CancellationToken ct)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            using var client = clients.CreateClient("ollama-developer");
+            var tags = await client.GetFromJsonAsync<JsonElement>("api/tags", deadline.Token);
+            return tags.GetProperty("models").EnumerateArray().Where(model =>
+                Number(model, "size") > 0 && Field(model, "remote_host") is null && Field(model, "remote_model") is null &&
+                Field(model, "name") is { Length: > 0 } name && !name.EndsWith("-cloud", StringComparison.OrdinalIgnoreCase) &&
+                !name.EndsWith(":cloud", StringComparison.OrdinalIgnoreCase) &&
+                Field(model, "digest") is { Length: 64 })
+                .Select(model => new LocalModel(Field(model, "name")!, Field(model, "digest")!,
+                    model.TryGetProperty("details", out var details) ? Field(details, "quantization_level") : null))
+                .OrderBy(model => model.Name, StringComparer.Ordinal).ToArray();
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or JsonException or
+            OperationCanceledException or InvalidOperationException or KeyNotFoundException)
+        {
+            return [];
+        }
+    }
+
+    public async Task<string?> Version(CancellationToken ct)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            using var client = clients.CreateClient("ollama-developer");
+            return Field(await client.GetFromJsonAsync<JsonElement>("api/version", deadline.Token), "version");
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or JsonException or OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    public async Task<int?> LoadedContext(string model, CancellationToken ct)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            using var client = clients.CreateClient("ollama-developer");
+            var list = await client.GetFromJsonAsync<JsonElement>("api/ps", deadline.Token);
+            return (int?)list.GetProperty("models").EnumerateArray().Where(m => Field(m, "name") == model)
+                .Select(m => Number(m, "context_length")).FirstOrDefault();
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or JsonException or
+            OperationCanceledException or InvalidOperationException or KeyNotFoundException)
+        {
+            return null;
+        }
+    }
+
+    public async Task<InferenceTurn> Chat(DevelopmentSpec spec, IReadOnlyList<JsonElement> messages, CancellationToken ct)
+    {
+        try
+        {
+            using var client = clients.CreateClient("ollama-developer");
+            var options = spec.Inference;
+            using var response = await client.PostAsJsonAsync("api/chat", new
+            {
+                model = spec.Model.Name, messages, tools = Tools, stream = false, think = options.Think,
+                options = new { num_ctx = options.ContextLength, num_predict = options.OutputTokens,
+                    temperature = options.Temperature, seed = options.Seed, top_k = options.TopK, top_p = options.TopP,
+                    presence_penalty = options.PresencePenalty }
+            }, ct);
+            if (!response.IsSuccessStatusCode)
+                throw new DevelopmentFailure($"Ollama rejected the coding request (HTTP {(int)response.StatusCode}).");
+            var data = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken: ct);
+            if (!data.TryGetProperty("message", out var message) || message.ValueKind != JsonValueKind.Object)
+                throw new DevelopmentFailure("Ollama returned an invalid coding response.");
+            return new(message, Number(data, "prompt_eval_count"), Number(data, "eval_count"), Number(data, "eval_duration"));
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or IOException)
+        {
+            throw new DevelopmentFailure("The local Ollama coding request failed.");
+        }
+    }
+
+    public static string? Field(JsonElement value, string key) => value.ValueKind == JsonValueKind.Object &&
+        value.TryGetProperty(key, out var property) && property.ValueKind == JsonValueKind.String ? property.GetString() : null;
+
+    private static long? Number(JsonElement value, string key) => value.ValueKind == JsonValueKind.Object &&
+        value.TryGetProperty(key, out var property) && property.ValueKind == JsonValueKind.Number &&
+        property.TryGetInt64(out var number) && number >= 0 ? number : null;
+}

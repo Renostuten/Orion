@@ -24,7 +24,7 @@ public sealed class AutomationService(OrionDb db, TimeProvider clock, IUpdates u
         var now = clock.GetUtcNow();
         await AddSeed(GitHubId, TaskKind.GitHubActivity, new(
             "GitHub Activity Monitor", "A monthly report on your GitHub commits and recent activity.",
-            "Check my GitHub activity for the current calendar month using the authenticated GitHub CLI. Determine how many commits I have made across accessible repositories. If no commits are found, identify the most recent commit date where possible. Summarise the findings and provide brief constructive encouragement if appropriate. Explain any limitations in the available GitHub activity data. Do not modify repositories.",
+            "Check my GitHub activity for the current calendar month using the authenticated GitHub CLI. Determine how many commits I have made across accessible repositories. If no commits are found, identify the most recent commit date where possible. Summarise the findings and provide brief constructive encouragement if appropriate but do not lable this as encouragement but conclusion instead. Explain any limitations in the available GitHub activity data. Do not modify repositories.",
             Trigger.Scheduled, "0 9 1 * *", null, null, true, 600, 2));
         await AddSeed(TestId, TaskKind.Report, new(
             "Local Event Check", "Confirms that a local test event can queue a Hermes run.",
