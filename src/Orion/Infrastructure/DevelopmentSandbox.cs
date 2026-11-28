@@ -14,6 +14,7 @@ public interface IDevelopmentSandbox : IDevelopmentEnvironment
     Task<byte[]> Archive(ApprovedRepository repository, string commit, CancellationToken ct);
     Task Open(Guid id, DevelopmentSpec spec, byte[] archive, CancellationToken ct);
     Task<ProcessOutput> Shell(Guid id, string command, CancellationToken ct);
+    Task<string> InspectChanges(Guid id, CancellationToken ct);
     Task<long?> PeakMemory(Guid id, CancellationToken ct);
     Task Freeze(Guid id, CancellationToken ct);
     Task<string> Capture(Guid id, CancellationToken ct);
@@ -173,6 +174,27 @@ public sealed class DockerDevelopmentSandbox(IConfiguration config) : IDevelopme
     public Task<ProcessOutput> Shell(Guid id, string command, CancellationToken ct) =>
         Docker(["exec", "-w", "/work/repo", Name(id, "agent"), "timeout", "--kill-after=2s", "90s", "/bin/sh", "-c", command], null, 20000, ct);
 
+    public async Task<string> InspectChanges(Guid id, CancellationToken ct)
+    {
+        var agent = Name(id, "agent");
+        // Compare against the capture container's own baseline while workspace writers are stopped.
+        await Require(["pause", agent], ct);
+        try
+        {
+            return await Capture(id, ["timeout", "--kill-after=1s", "10s"], ct);
+        }
+        finally
+        {
+            // On cancellation, Freeze removes the paused container before final capture.
+            if (!ct.IsCancellationRequested)
+            {
+                using var resume = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                try { await Require(["unpause", agent], resume.Token); }
+                catch (OperationCanceledException) { throw new DevelopmentFailure("The agent sandbox could not be resumed."); }
+            }
+        }
+    }
+
     public async Task<long?> PeakMemory(Guid id, CancellationToken ct)
     {
         var response = await Docker(["exec", Name(id, "agent"), "cat", "/sys/fs/cgroup/memory.peak"], null, 100, ct);
@@ -185,9 +207,13 @@ public sealed class DockerDevelopmentSandbox(IConfiguration config) : IDevelopme
             throw new DevelopmentFailure("The agent sandbox could not be stopped before verification.");
     }
 
-    public async Task<string> Capture(Guid id, CancellationToken ct)
+    public Task<string> Capture(Guid id, CancellationToken ct) => Capture(id, [], ct);
+
+    private async Task<string> Capture(Guid id, string[] deadline, CancellationToken ct)
     {
-        var result = await Docker(["exec", Name(id, "capture"), "python3", "/opt/orion/runner.py", "capture"], null, 8_000_000, ct);
+        // A cancelled Docker client may leave its exec process running. Serialize access to the scratch checkout.
+        var result = await Docker(["exec", Name(id, "capture"), "flock", "/tmp/orion-capture.lock", .. deadline,
+            "python3", "/opt/orion/runner.py", "capture"], null, 8_000_000, ct);
         if (result.ExitCode != 0 || result.Truncated)
             throw new DevelopmentFailure("The isolated workspace could not be captured within artifact limits.");
         return result.Output;

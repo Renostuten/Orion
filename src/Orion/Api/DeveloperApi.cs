@@ -83,7 +83,7 @@ public sealed class DeveloperQueries(OrionDb db)
             return new
             {
                 Key = group.Key, first.Spec.Benchmark!.Id, first.Spec.Benchmark.Name, first.Spec.DefinitionVersion,
-                first.Spec.DefinitionDigest, first.Spec.Commit, first.Spec.Images, first.Spec.Agent, first.Spec.Inference.ContextLength,
+                first.Spec.DefinitionDigest, first.Spec.Commit, first.Spec.Images, Agent = first.Summary!.Agent ?? first.Spec.Agent, first.Spec.Inference.ContextLength,
                 first.Summary!.ActualContextLength, first.Summary.Gpu, first.Summary.OllamaVersion, first.TimeoutSeconds,
                 Models = group.GroupBy(r => r.Spec.Model).OrderBy(g => g.Key.Name).Select(model =>
                 {
@@ -111,7 +111,7 @@ public sealed class DeveloperQueries(OrionDb db)
     private static string ComparisonKey(DeveloperRunRow r) => Convert.ToHexStringLower(SHA256.HashData(
         JsonSerializer.SerializeToUtf8Bytes(new
         {
-            r.Spec.Benchmark!.Id, r.Spec.DefinitionDigest, r.Spec.Commit, r.Spec.Images, r.Spec.Agent, r.Spec.InferenceProvider,
+            r.Spec.Benchmark!.Id, r.Spec.DefinitionDigest, r.Spec.Commit, r.Spec.Images, Agent = r.Summary!.Agent ?? r.Spec.Agent, r.Spec.InferenceProvider,
             r.Spec.Inference, r.Spec.Limits, r.TimeoutSeconds, r.Spec.Verification, r.Summary!.ActualContextLength, r.Summary.Gpu,
             r.Summary.GpuTotalMiB, r.Summary.OllamaVersion, r.Summary.ProcessorArchitecture, r.Summary.LogicalProcessors, r.Summary.HostMemoryBytes
         })));

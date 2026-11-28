@@ -11,7 +11,7 @@ type Catalog = {
 type Outcome = 'Passed' | 'PartiallyPassed' | 'Failed' | 'TimedOut' | 'Cancelled' | 'InfrastructureError' | 'ManualReviewRequired'
 type Spec = {
   repository: string; commit: string; model: Model; agent: string; inferenceProvider: string; images: { agent: string; evaluator: string };
-  benchmark: Task | null; definitionVersion: string | null; definitionDigest: string | null; batchId: string | null;
+  benchmark: Task | null; definitionVersion: string | null; definitionDigest: string | null; batchId: string | null; readOnly?: boolean;
   inference: { contextLength: number; outputTokens: number; temperature: number; seed: number; think: boolean };
   limits: { cpus: number; memoryMiB: number; workspaceMiB: number; pids: number; turns: number }; verification: string[];
 }
@@ -30,12 +30,13 @@ type Result = {
   inputTokens: number | null; outputTokens: number | null; totalTokens: number | null; tokensPerSecond: number | null;
   peakVramMiB: number | null; peakSandboxMemoryBytes: number | null; gpu: string | null; gpuTotalMiB: number | null;
   ollamaVersion: string | null; actualContextLength: number | null; reviewReason: string | null;
+  agent?: string | null; codingTermination?: string | null; verificationSkippedReason?: string | null;
   processorArchitecture: string | null; logicalProcessors: number | null; hostMemoryBytes: number | null;
   review: { outcome: Outcome; notes: string; timestamp: string } | null;
 }
 type RunDetail = { run: Run; instructions: string; result: Result | null; logs: { timestamp: string; message: string; level: string }[] }
 type Comparison = {
-  key: string; id: string; name: string; commit: string; definitionVersion: string; definitionDigest: string;
+  key: string; id: string; name: string; commit: string; definitionVersion: string; definitionDigest: string; agent: string;
   contextLength: number; actualContextLength: number | null; gpu: string | null; ollamaVersion: string | null; timeoutSeconds: number;
   models: { model: Model; attempts: number; passed: number; partial: number; failed: number; review: number; other: number;
     completionRate: number; averageDurationMs: number | null; averageTokens: number | null; averageFiles: number | null;
@@ -71,6 +72,7 @@ function QueueForm({ catalog, benchmark, path, notify }: {
   const [selectedRepo, setSelectedRepo] = useState('')
   const [commit, setCommit] = useState('')
   const [instructions, setInstructions] = useState('')
+  const [readOnly, setReadOnly] = useState(false)
   const [timeout, setTimeoutSeconds] = useState(900)
   const [working, setWorking] = useState(false)
   const [error, setError] = useState('')
@@ -83,7 +85,7 @@ function QueueForm({ catalog, benchmark, path, notify }: {
     setError('')
     try {
       const { ids } = await api<{ ids: string[] }>('/developer/runs', 'POST',
-        id ? { benchmark: id, model } : { repository, commit, instructions, model, timeoutSeconds: timeout })
+        id ? { benchmark: id, model } : { repository, commit, instructions, model, timeoutSeconds: timeout, readOnly })
       notify(ids.length === 1 ? 'Execution queued.' : `${ids.length} benchmark attempts queued.`)
       window.location.hash = `${path}/${ids[0]}`
     } catch (err) { setError((err as Error).message) }
@@ -127,6 +129,7 @@ function QueueForm({ catalog, benchmark, path, notify }: {
       </div>
       <label className="field">Development instructions<textarea required maxLength={20000} rows={6} value={instructions}
         onChange={event => setInstructions(event.target.value)}/></label>
+      <label><input type="checkbox" checked={readOnly} onChange={event => setReadOnly(event.target.checked)}/> Read-only investigation</label>
       <ErrorBox error={error}/>
       <div><button className="button primary" disabled={disabled}>Start execution</button></div>
     </form>}
@@ -193,7 +196,8 @@ function Inspection({ id, version, path, notify }: { id: string; version: number
       <dl className="developer-metadata">
         <div><dt>Repository and commit</dt><dd>{run.spec.repository} · <code>{run.spec.commit}</code></dd></div>
         <div><dt>Model</dt><dd>{run.spec.model.name} · {run.spec.model.quantization ?? 'Quantisation unavailable'}</dd></div>
-        <div><dt>Inference and agent</dt><dd>{run.spec.inferenceProvider} {result?.ollamaVersion ?? ''} · {run.spec.agent}</dd></div>
+        <div><dt>Inference and agent</dt><dd>{run.spec.inferenceProvider} {result?.ollamaVersion ?? ''} · {result?.agent ?? run.spec.agent}</dd></div>
+        {result?.codingTermination && <div><dt>Coding termination</dt><dd>{spaced(result.codingTermination)}</dd></div>}
         <div><dt>Context</dt><dd>{number(run.spec.inference.contextLength)} requested · {number(result?.actualContextLength)} loaded</dd></div>
         <div><dt>Queued / started / finished</dt><dd>{date(run.queuedAt)} / {date(run.startedAt)} / {date(run.finishedAt)}</dd></div>
         <div><dt>Execution / time limit</dt><dd>{duration(run.executionDurationMs)} / {duration(run.timeoutSeconds * 1000)}</dd></div>
@@ -203,7 +207,7 @@ function Inspection({ id, version, path, notify }: { id: string; version: number
         <div><dt>Agent sandbox memory peak</dt><dd>{memory(result?.peakSandboxMemoryBytes, 1024 ** 3)}</dd></div>
       </dl>
       <details><summary>Instructions</summary><pre>{instructions}</pre></details>
-      <details><summary>Reproducibility metadata</summary><pre>{JSON.stringify({ ...run.spec, hardware: {
+      <details><summary>Reproducibility metadata</summary><pre>{JSON.stringify({ ...run.spec, agent: result?.agent ?? run.spec.agent, hardware: {
         gpu: result?.gpu, gpuTotalMiB: result?.gpuTotalMiB, hostMemoryBytes: result?.hostMemoryBytes,
         logicalProcessors: result?.logicalProcessors, architecture: result?.processorArchitecture }, timeoutSeconds: run.timeoutSeconds }, null, 2)}</pre></details>
       {result?.output && <details open><summary>Agent output</summary><pre>{result.output}</pre></details>}
@@ -213,6 +217,7 @@ function Inspection({ id, version, path, notify }: { id: string; version: number
         {result.changes.diffTruncated && <p>The diff exceeded the capture limit and is truncated.</p>}
         {result.changes.diff && <><button className="button secondary" onClick={() => downloadPatch(result.changes!.diff)}>Download diff</button><pre>{result.changes.diff}</pre></>}
       </details>}
+      {result?.verificationSkippedReason && <p>Independent verification skipped. {result.verificationSkippedReason}</p>}
       {result?.checks?.length ? <details open><summary>Build, test and acceptance results</summary>
         {result.checks.map(check => <details key={check.name} className="developer-check"><summary>{spaced(check.name)} · {check.passed ? 'Passed' : 'Failed'}</summary><pre>{check.output}</pre></details>)}
       </details> : null}
@@ -258,7 +263,7 @@ function Compare({ version }: { version: number }) {
     {state?.data?.length ? <div className="automation-form developer-detail">
       {state.data.map(group => <details key={group.key} open>
         <summary>{group.id} · {group.name} · definition {group.definitionVersion} · {group.commit.slice(0, 12)} · {group.key.slice(0, 8)}</summary>
-        <p>{number(group.contextLength)} requested context · {number(group.actualContextLength)} loaded · {duration(group.timeoutSeconds * 1000)} limit
+        <p>{group.agent} · {number(group.contextLength)} requested context · {number(group.actualContextLength)} loaded · {duration(group.timeoutSeconds * 1000)} limit
           {group.gpu ? ` · ${group.gpu}` : ''}{group.ollamaVersion ? ` · Ollama ${group.ollamaVersion}` : ''}</p>
         <div className="table-scroll"><table>
           <thead><tr><th>Model</th><th>Attempts</th><th>Pass / partial / fail</th><th>Review / other</th><th>Completion</th>

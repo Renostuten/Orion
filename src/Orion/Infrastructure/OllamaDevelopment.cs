@@ -1,11 +1,13 @@
 using System.Net.Http.Json;
-using System.Text;
 using System.Text.Json;
 using Orion.Application;
 
 namespace Orion.Infrastructure;
 
-public sealed record InferenceTurn(JsonElement Message, long? InputTokens, long? OutputTokens, long? GenerationNs);
+public sealed record InferenceTurn(JsonElement Message, long? InputTokens, long? OutputTokens, long? GenerationNs,
+    string? DoneReason = null, bool? Done = null);
+
+internal sealed class DevelopmentModelFailure(string diagnostic) : Exception(diagnostic);
 
 public interface IDevelopmentInference : ILocalModels
 {
@@ -29,7 +31,7 @@ public sealed class OllamaDevelopment(IHttpClientFactory clients) : IDevelopment
                 {
                     type = "object",
                     properties = new { command = new { type = "string", description = "Command relative to the repository root." } },
-                    required = new[] { "command" }
+                    required = new[] { "command" }, additionalProperties = false
                 }
             }
         }
@@ -106,15 +108,22 @@ public sealed class OllamaDevelopment(IHttpClientFactory clients) : IDevelopment
                     presence_penalty = options.PresencePenalty }
             }, ct);
             if (!response.IsSuccessStatusCode)
-                throw new DevelopmentFailure($"Ollama rejected the coding request (HTTP {(int)response.StatusCode}).");
+                throw new DevelopmentModelFailure($"model error (HTTP {(int)response.StatusCode})");
             var data = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken: ct);
-            if (!data.TryGetProperty("message", out var message) || message.ValueKind != JsonValueKind.Object)
-                throw new DevelopmentFailure("Ollama returned an invalid coding response.");
-            return new(message, Number(data, "prompt_eval_count"), Number(data, "eval_count"), Number(data, "eval_duration"));
+            if (data.ValueKind != JsonValueKind.Object || !data.TryGetProperty("message", out var message) ||
+                Field(message, "role") != "assistant")
+                throw new DevelopmentModelFailure("model error (invalid chat response)");
+            bool? done = data.TryGetProperty("done", out var value) ? value.ValueKind == JsonValueKind.True : null;
+            return new(message, Number(data, "prompt_eval_count"), Number(data, "eval_count"), Number(data, "eval_duration"),
+                Field(data, "done_reason"), done);
         }
-        catch (Exception ex) when (ex is HttpRequestException or JsonException or IOException)
+        catch (JsonException)
         {
-            throw new DevelopmentFailure("The local Ollama coding request failed.");
+            throw new DevelopmentModelFailure("model error (invalid response JSON)");
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException)
+        {
+            throw new DevelopmentFailure("The local Ollama service could not be reached.");
         }
     }
 

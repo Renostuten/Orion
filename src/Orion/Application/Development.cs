@@ -23,9 +23,10 @@ public sealed record InferenceOptions(int ContextLength, int OutputTokens, doubl
     int TopK = 20, double TopP = 0.95, double PresencePenalty = 0);
 public sealed record DevelopmentSpec(string Repository, string Commit, LocalModel Model, SandboxImages Images,
     string Agent, InferenceOptions Inference, DevelopmentLimits Limits, BenchmarkTask? Benchmark,
-    string? DefinitionVersion, string? DefinitionDigest, string[] Verification, Guid? BatchId, string InferenceProvider = "Ollama");
+    string? DefinitionVersion, string? DefinitionDigest, string[] Verification, Guid? BatchId, string InferenceProvider = "Ollama",
+    bool ReadOnly = false);
 public sealed record DevelopmentRequest(string? Repository, string? Commit, string? Instructions, string? Model,
-    int? TimeoutSeconds, string? Benchmark);
+    int? TimeoutSeconds, string? Benchmark, bool ReadOnly = false);
 public sealed record ReviewRequest(DevelopmentOutcome Outcome, string? Notes);
 
 public interface IDevelopmentEnvironment
@@ -42,7 +43,7 @@ public interface ILocalModels
 public sealed class DevelopmentCatalog(IConfiguration config)
 {
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    public const string Agent = "ORION Ollama tools/1";
+    public const string Agent = "ORION Ollama tools/2";
     public bool Enabled => config.GetValue<bool>("Developer:Enabled");
     public DevelopmentLimits CustomLimits => config.GetSection("Developer:Limits").Get<DevelopmentLimits>() ?? DevelopmentLimits.Default;
     public int ContextLength => config.GetValue("Developer:ContextLength", 65536);
@@ -103,7 +104,8 @@ public sealed class DevelopmentService(OrionDb db, AutomationService queue, Deve
         var runs = tasks.Select((task, index) =>
         {
             var spec = new DevelopmentSpec(repo.Id, commit, model, images, DevelopmentCatalog.Agent, inference, limits,
-                task, benchmark ? suite.Version : null, benchmark ? digest : null, verification, batch);
+                task, benchmark ? suite.Version : null, benchmark ? digest : null, verification, batch,
+                ReadOnly: !benchmark && request.ReadOnly);
             var prompt = task is null ? instructions! :
                 $"{task.Instructions}\n\nAcceptance criteria:\n- {string.Join("\n- ", task.Acceptance)}\n\nExpected behaviour: {task.Expected}";
             return AutomationExecution.Develop(task is null ? $"Development · {repo.Name}" : $"{task.Id} · {task.Name}",
