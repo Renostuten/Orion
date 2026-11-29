@@ -99,6 +99,7 @@ public class PostgresTests
                         Assert.Contains("staged patch", detail.GetProperty("result").GetProperty("changes").GetProperty("diff").GetString());
                         var comparison = JsonSerializer.SerializeToElement(await queries.Compare(ct), DevelopmentCatalog.Json);
                         Assert.Equal(5, comparison.GetArrayLength());
+                        Assert.All(comparison.EnumerateArray(), group => Assert.Equal("standard", group.GetProperty("profile").GetString()));
                         var legacy = scope.ServiceProvider.GetRequiredService<Queries>();
                         Assert.Null(await legacy.Detail(attempts[0], ct));
                         break;
@@ -116,6 +117,90 @@ public class PostgresTests
         {
             await using var drop = new NpgsqlCommand($"DROP DATABASE {database}", admin);
             await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task StoresBenchmarkProfilesAndComparesOnlyEquivalentAttempts()
+    {
+        var rootConnection = Environment.GetEnvironmentVariable("ORION_TEST_CONNECTION")!;
+        var database = "orion_profiles_test_" + Guid.NewGuid().ToString("N");
+        await using var admin = new NpgsqlConnection(rootConnection);
+        await admin.OpenAsync();
+        await using var create = new NpgsqlCommand($"CREATE DATABASE {database}", admin);
+        await create.ExecuteNonQueryAsync();
+        try
+        {
+            var connection = new NpgsqlConnectionStringBuilder(rootConnection) { Database = database, Pooling = false }.ConnectionString;
+            using var db = new OrionDb(new DbContextOptionsBuilder<OrionDb>().UseNpgsql(connection).Options);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var ct = deadline.Token;
+            await db.Database.MigrateAsync(ct);
+            var settings = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Developer:Enabled"] = "true",
+                ["Developer:Repositories:0:Id"] = "orion", ["Developer:Repositories:0:Name"] = "ORION",
+                ["Developer:Repositories:0:Path"] = "fixture"
+            }).Build();
+            var catalog = new DevelopmentCatalog(settings);
+            var updates = new NoUpdates();
+            var environment = new FakeDevelopment();
+            var service = new DevelopmentService(db, new AutomationService(db, TimeProvider.System, updates),
+                catalog, environment, environment, updates, TimeProvider.System);
+            var request = new DevelopmentRequest(null, null, null, DevelopmentTests.Model.Name, 3600, "B02");
+            await Assert.ThrowsAsync<ValidationFailure>(() => service.Enqueue(request with { Profile = "unknown" }, ct));
+            foreach (var profile in new string?[] { null, "standard", "extended" })
+                await service.Enqueue(request with { Profile = profile }, ct);
+
+            var rows = await db.Executions.ToArrayAsync(ct);
+            Assert.Equal(3, rows.Length);
+            foreach (var row in rows)
+            {
+                var spec = JsonSerializer.Deserialize<DevelopmentSpec>(row.DeveloperSpec!, DevelopmentCatalog.Json)!;
+                Assert.Equal(DevelopmentCatalog.Agent, spec.Agent);
+                Assert.Equal(1800, row.TimeoutSeconds);
+                Assert.Equal(65536, spec.Inference.ContextLength);
+                Assert.Equal(spec.Profile == "extended" ? 8192 : 4096, spec.Inference.OutputTokens);
+                Assert.Equal(spec.Profile == "extended" ? 100 : 48, spec.Limits.Turns);
+                Assert.False(spec.Inference.Truncate);
+                Assert.False(spec.Inference.Shift);
+                Complete(row);
+            }
+            var standard = rows.Select(row => JsonSerializer.Deserialize<DevelopmentSpec>(row.DeveloperSpec!, DevelopmentCatalog.Json)!)
+                .First(spec => spec.Profile == "standard");
+            foreach (var spec in new[]
+            {
+                standard with { Agent = "ORION Ollama tools/2", Profile = "standard" },
+                standard with { Inference = standard.Inference with { Seed = 27 }, Profile = "standard" }
+            })
+            {
+                var row = AutomationExecution.Develop("Fixture", "Fixture", JsonSerializer.Serialize(spec, DevelopmentCatalog.Json),
+                    1800, DateTimeOffset.UtcNow, "B02");
+                Complete(row);
+                db.Add(row);
+            }
+            await db.SaveChangesAsync(ct);
+            db.ChangeTracker.Clear();
+            var comparison = JsonSerializer.SerializeToElement(await new DeveloperQueries(db).Compare(ct), DevelopmentCatalog.Json);
+            Assert.Equal(4, comparison.GetArrayLength());
+            Assert.Equal([1, 1, 1, 2], comparison.EnumerateArray().Select(item =>
+                item.GetProperty("models")[0].GetProperty("attempts").GetInt32()).Order());
+            Assert.Equal(100, comparison.EnumerateArray().Single(item =>
+                item.GetProperty("profile").GetString() == "extended").GetProperty("turns").GetInt32());
+        }
+        finally
+        {
+            await using var drop = new NpgsqlCommand($"DROP DATABASE {database}", admin);
+            await drop.ExecuteNonQueryAsync();
+        }
+
+        static void Complete(AutomationExecution row)
+        {
+            var result = new DevelopmentResult(DevelopmentOutcome.Passed, ActualContextLength: 65536);
+            row.Start(DateTimeOffset.UtcNow);
+            row.RecordDevelopment(null, JsonSerializer.Serialize(result, DevelopmentCatalog.Json),
+                JsonSerializer.Serialize(DevelopmentSummary.From(result), DevelopmentCatalog.Json));
+            row.Complete(DateTimeOffset.UtcNow, "Done", null, null);
         }
     }
 

@@ -17,9 +17,11 @@ RUN dotnet restore tests/Orion.Tests/Orion.Tests.csproj -p:NuGetAudit=false \
     && rm -rf src/Orion/obj tests/Orion.Tests/obj
 
 FROM runtime AS worker
+LABEL org.orion.developer.protocol="3"
 COPY --from=setup /opt/nuget /opt/nuget
 COPY --from=setup /opt/baseline/web/node_modules /opt/web-deps
 COPY runner.py /opt/orion/runner.py
+COPY workspace.py /opt/orion/workspace.py
 WORKDIR /tmp
 USER 10001:10001
 

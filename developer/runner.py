@@ -1,4 +1,5 @@
 """Trusted sandbox entry points. The host never extracts candidate files."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -60,9 +61,13 @@ def capture():
             shutil.rmtree(entry)
         else:
             entry.unlink()
-    prohibited = []
+    # os.walk follows a symlink supplied as its starting directory.
+    # Require a directory on the workspace mount before walking the submission.
+    root_valid = not SUBMISSION.is_symlink() and SUBMISSION.is_dir()
+    prohibited = [] if root_valid else ["workspace root"]
+    manifest = []
     size = 0
-    for relative, regular in paths(SUBMISSION):
+    for relative, regular in paths(SUBMISSION) if root_valid else ():
         if not regular or len(str(relative)) > 400 or any(ord(i) < 32 for i in str(relative)):
             prohibited.append(str(relative))
             continue
@@ -72,15 +77,23 @@ def capture():
             raise ValueError("Submission artifact exceeds 40 MiB")
         output = CANDIDATE / relative
         output.parent.mkdir(exist_ok=True, parents=True)
-        shutil.copyfile(source, output)
-        output.chmod(0o755 if source.stat().st_mode & stat.S_IXUSR else 0o644)
+        mode = 0o755 if source.stat().st_mode & stat.S_IXUSR else 0o644
+        digest = hashlib.sha256()
+        with source.open("rb") as original, output.open("wb") as copy:
+            while block := original.read(65536):
+                digest.update(block)
+                copy.write(block)
+        output.chmod(mode)
+        manifest.append((str(relative), mode, digest.hexdigest()))
     git(CANDIDATE, "add", "--force", "--all")
     changed = git(CANDIDATE, "diff", "--cached", "--name-only", "--no-renames", "-z").decode().split("\0")[:-1]
     patch = git(CANDIDATE, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames")
     stats = git(CANDIDATE, "diff", "--cached", "--numstat", "--no-renames", "-z", "--", "tests/Orion.Tests")
     removed = [file for _, deleted, file in (row.split("\t", 2) for row in stats.decode().split("\0")[:-1]) if deleted != "0"]
+    snapshot_digest = hashlib.sha256(json.dumps([sorted(manifest), sorted(prohibited)]).encode("ascii")).hexdigest()
     print(json.dumps(dict(files=changed, prohibited=prohibited, diff=patch[:PATCH_LIMIT].decode(errors="replace"),
-                          diffTruncated=len(patch) > PATCH_LIMIT, removedTestLines=removed)))
+                          diffTruncated=len(patch) > PATCH_LIMIT, removedTestLines=removed,
+                          snapshotDigest=snapshot_digest)))
 
 
 def process(args, env=None, cwd=CANDIDATE):
@@ -92,6 +105,26 @@ def process(args, env=None, cwd=CANDIDATE):
         output = data[:LOG_LIMIT].decode(errors="replace")
         code = child.wait()
     return code, output + ("\n[Output truncated]" if len(data) > LOG_LIMIT else "")
+
+
+def candidate_process(args, env=None):
+    with subprocess.Popen(args, cwd=CANDIDATE, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
+        first = bytearray()
+        tail = bytearray()
+        diagnostics = []
+        for raw in iter(lambda: child.stdout.readline(8192), b""):
+            first.extend(raw[:max(0, 1500 - len(first))])
+            tail.extend(raw)
+            del tail[:-4000]
+            lower = raw.lower()
+            if len(diagnostics) < 20 and any(term in lower for term in (
+                    b"error", b"failed", b"[fail]", b"failure", b"expected", b"actual", b"stack trace", b":line ")):
+                diagnostic = raw.strip()[:600]
+                if diagnostic not in diagnostics:
+                    diagnostics.append(diagnostic)
+        code = child.wait()
+    output = b"\n".join(diagnostics) if code and diagnostics else bytes(first if code == 0 else tail)
+    return code, output.decode(errors="replace")
 
 
 def start_database():
@@ -106,10 +139,11 @@ def start_database():
             raise RuntimeError("Isolated PostgreSQL failed to start: " + output)
 
 
-def verification(check):
+def verification(check, candidate_only=False):
     project = "tests/Orion.Tests/Orion.Tests.csproj"
     args = ["dotnet", "test", project, "-p:NuGetAudit=false", "--verbosity", "quiet"]
     env = os.environ.copy()
+    run = candidate_process if candidate_only else process
     if check in ("baseline-tests", "candidate-tests"):
         start_database()
         env["ORION_TEST_CONNECTION"] = DB
@@ -120,18 +154,18 @@ def verification(check):
             changed.rename(saved)
         shutil.copytree(BASE / "tests", changed)
         try:
-            code, output = process(args, env)
+            code, output = run(args, env)
         finally:
             shutil.rmtree(changed)
             if saved.exists():
                 saved.rename(changed)
     elif check == "candidate-tests":
-        code, output = process(args, env)
+        code, output = run(args, env)
     elif check == "backend-build":
-        code, output = process(["dotnet", "build", "src/Orion/Orion.csproj", "-p:NuGetAudit=false", "--verbosity", "quiet"])
+        code, output = run(["dotnet", "build", "src/Orion/Orion.csproj", "-p:NuGetAudit=false", "--verbosity", "quiet"])
     elif check == "frontend-build":
         dependencies(CANDIDATE)
-        code, output = process(["npm", "--prefix", "web", "run", "build"])
+        code, output = run(["npm", "--prefix", "web", "run", "build"])
     else:
         raise ValueError("Unknown verification step")
     print(json.dumps(dict(name=check, passed=code == 0, exitCode=code, output=output)))
@@ -145,6 +179,11 @@ if __name__ == "__main__":
         capture()
     elif action == "check":
         verification(sys.argv[2])
+    elif action == "candidate-check" and sys.argv[2] in ("backend-build", "frontend-build", "candidate-tests"):
+        verification(sys.argv[2], candidate_only=True)
+    elif action == "workspace":
+        from workspace import execute
+        execute(WORK, sys.argv[2])
     elif action == "functional":
         from checks import evaluate
         print(json.dumps(evaluate(sys.argv[2])))

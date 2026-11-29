@@ -15,18 +15,26 @@ public sealed record DevelopmentLimits(int Cpus, int MemoryMiB, int WorkspaceMiB
 public sealed record BenchmarkTask(string Id, string Name, string Difficulty, int TimeoutSeconds,
     string Description, string Instructions, string[] Acceptance, string Expected);
 public sealed record BenchmarkSuite(string Version, string Repository, string Commit, int ContextLength,
-    DevelopmentLimits Resources, string[] Verification, BenchmarkTask[] Tasks);
+    DevelopmentLimits Resources, string[] Verification, BenchmarkTask[] Tasks)
+{
+    public BenchmarkProfile[] Profiles =>
+    [
+        new("standard", "Standard", ContextLength, Resources),
+        new("extended", "Extended", ContextLength, Resources with { Turns = 100, OutputTokens = 8192 })
+    ];
+}
+public sealed record BenchmarkProfile(string Id, string Name, int ContextLength, DevelopmentLimits Limits);
 public sealed record ApprovedRepository(string Id, string Name, string Path, string[]? Verification = null);
 public sealed record LocalModel(string Name, string Digest, string? Quantization);
 public sealed record SandboxImages(string Agent, string Evaluator);
 public sealed record InferenceOptions(int ContextLength, int OutputTokens, double Temperature, int Seed, bool Think,
-    int TopK = 20, double TopP = 0.95, double PresencePenalty = 0);
+    int TopK = 20, double TopP = 0.95, double PresencePenalty = 0, bool? Truncate = null, bool? Shift = null);
 public sealed record DevelopmentSpec(string Repository, string Commit, LocalModel Model, SandboxImages Images,
     string Agent, InferenceOptions Inference, DevelopmentLimits Limits, BenchmarkTask? Benchmark,
     string? DefinitionVersion, string? DefinitionDigest, string[] Verification, Guid? BatchId, string InferenceProvider = "Ollama",
-    bool ReadOnly = false);
+    bool ReadOnly = false, string? Profile = null);
 public sealed record DevelopmentRequest(string? Repository, string? Commit, string? Instructions, string? Model,
-    int? TimeoutSeconds, string? Benchmark, bool ReadOnly = false);
+    int? TimeoutSeconds, string? Benchmark, bool ReadOnly = false, string? Profile = null);
 public sealed record ReviewRequest(DevelopmentOutcome Outcome, string? Notes);
 
 public interface IDevelopmentEnvironment
@@ -43,7 +51,7 @@ public interface ILocalModels
 public sealed class DevelopmentCatalog(IConfiguration config)
 {
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    public const string Agent = "ORION Ollama tools/2";
+    public const string Agent = "ORION Ollama tools/4";
     public bool Enabled => config.GetValue<bool>("Developer:Enabled");
     public DevelopmentLimits CustomLimits => config.GetSection("Developer:Limits").Get<DevelopmentLimits>() ?? DevelopmentLimits.Default;
     public int ContextLength => config.GetValue("Developer:ContextLength", 65536);
@@ -75,6 +83,10 @@ public sealed class DevelopmentService(OrionDb db, AutomationService queue, Deve
             var id => new BenchmarkTask?[] { suite.Tasks.SingleOrDefault(t => t.Id == id) ?? throw new ValidationFailure("Unknown benchmark.") }
         };
         var benchmark = request.Benchmark is not null;
+        if (!benchmark && request.Profile is not null)
+            throw new ValidationFailure("Resource profiles apply to benchmark runs.");
+        var profile = benchmark ? suite.Profiles.SingleOrDefault(p => p.Id == (request.Profile ?? "standard"))
+            ?? throw new ValidationFailure("Unknown benchmark resource profile.") : null;
         var repo = catalog.Repository(benchmark ? suite.Repository : request.Repository);
         var model = (await models.List(ct)).SingleOrDefault(m => m.Name == request.Model)
             ?? throw new ValidationFailure("Select an installed local model.");
@@ -87,13 +99,14 @@ public sealed class DevelopmentService(OrionDb db, AutomationService queue, Deve
             throw new ValidationFailure("Supply a full 40-character Git commit ID.");
         var commit = await environment.ResolveCommit(repo, revision, ct);
         var images = await environment.ResolveImages(benchmark ? commit : null, ct);
-        var limits = benchmark ? suite.Resources : catalog.CustomLimits;
-        var context = benchmark ? suite.ContextLength : catalog.ContextLength;
+        var limits = profile?.Limits ?? catalog.CustomLimits;
+        var context = profile?.ContextLength ?? catalog.ContextLength;
         if (context is < 4096 or > 262144 || limits.Cpus is < 1 or > 16 || limits.MemoryMiB is < 1024 or > 16384 ||
-            limits.WorkspaceMiB is < 64 or > 2048 || limits.Pids is < 32 or > 512 || limits.Turns is < 1 or > 96 ||
+            limits.WorkspaceMiB is < 64 or > 2048 || limits.Pids is < 32 or > 512 || limits.Turns < 1 ||
+            limits.Turns > (profile is null ? 96 : 100) ||
             limits.OutputTokens is < 256 or > 8192 || limits.OutputTokens > context / 2)
             throw new ValidationFailure("The developer context or resource limits are outside supported bounds.");
-        var inference = new InferenceOptions(context, limits.OutputTokens, 0.2, 42, true);
+        var inference = new InferenceOptions(context, limits.OutputTokens, 0.2, 42, true, Truncate: false, Shift: false);
         Guid? batch = tasks.Length > 1 ? Guid.NewGuid() : null;
         var now = clock.GetUtcNow();
         var verification = benchmark ? suite.Verification : repo.Verification ??
@@ -105,7 +118,7 @@ public sealed class DevelopmentService(OrionDb db, AutomationService queue, Deve
         {
             var spec = new DevelopmentSpec(repo.Id, commit, model, images, DevelopmentCatalog.Agent, inference, limits,
                 task, benchmark ? suite.Version : null, benchmark ? digest : null, verification, batch,
-                ReadOnly: !benchmark && request.ReadOnly);
+                ReadOnly: !benchmark && request.ReadOnly, Profile: profile?.Id);
             var prompt = task is null ? instructions! :
                 $"{task.Instructions}\n\nAcceptance criteria:\n- {string.Join("\n- ", task.Acceptance)}\n\nExpected behaviour: {task.Expected}";
             return AutomationExecution.Develop(task is null ? $"Development · {repo.Name}" : $"{task.Id} · {task.Name}",

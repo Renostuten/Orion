@@ -1,4 +1,4 @@
-param([string] $Image = 'orion-developer:0.2', [string] $EvaluatorImage = 'orion-developer-evaluator:0.2')
+param([string] $Image = 'orion-developer:0.3', [string] $EvaluatorImage = 'orion-developer-evaluator:0.3')
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -6,7 +6,7 @@ $catalog = Get-Content (Join-Path $root 'developer/benchmarks.json') -Raw | Conv
 $stage = Join-Path ([IO.Path]::GetTempPath()) ('orion-developer-' + [guid]::NewGuid().ToString('N'))
 try {
     New-Item -ItemType Directory -Path $stage | Out-Null
-    foreach ($file in @('Dockerfile', 'runner.py', 'checks.py')) {
+    foreach ($file in @('Dockerfile', 'runner.py', 'workspace.py', 'checks.py')) {
         Copy-Item -LiteralPath (Join-Path $root "developer/$file") -Destination $stage
     }
     New-Item -ItemType Directory -Path (Join-Path $stage 'baseline') | Out-Null

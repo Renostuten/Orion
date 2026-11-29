@@ -1,4 +1,5 @@
 using System.Net.Http.Json;
+using System.Net;
 using System.Text.Json;
 using Orion.Application;
 
@@ -8,6 +9,7 @@ public sealed record InferenceTurn(JsonElement Message, long? InputTokens, long?
     string? DoneReason = null, bool? Done = null);
 
 internal sealed class DevelopmentModelFailure(string diagnostic) : Exception(diagnostic);
+internal sealed class DevelopmentContextLimit : Exception;
 
 public interface IDevelopmentInference : ILocalModels
 {
@@ -18,25 +20,6 @@ public interface IDevelopmentInference : ILocalModels
 
 public sealed class OllamaDevelopment(IHttpClientFactory clients) : IDevelopmentInference
 {
-    private static readonly object[] Tools =
-    [
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "shell",
-                description = "Run a POSIX shell command in the disposable repository. Inspect, edit, build and test here. Output is bounded. No network or host files.",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new { command = new { type = "string", description = "Command relative to the repository root." } },
-                    required = new[] { "command" }, additionalProperties = false
-                }
-            }
-        }
-    ];
-
     public async Task<IReadOnlyList<LocalModel>> List(CancellationToken ct)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -100,15 +83,30 @@ public sealed class OllamaDevelopment(IHttpClientFactory clients) : IDevelopment
         {
             using var client = clients.CreateClient("ollama-developer");
             var options = spec.Inference;
-            using var response = await client.PostAsJsonAsync("api/chat", new
+            using var request = new HttpRequestMessage(HttpMethod.Post, "api/chat");
+            request.Content = JsonContent.Create(new
             {
-                model = spec.Model.Name, messages, tools = Tools, stream = false, think = options.Think,
+                model = spec.Model.Name, messages, tools = DevelopmentTools.Definitions, stream = false, think = options.Think,
+                truncate = options.Truncate ?? false, shift = options.Shift ?? false,
                 options = new { num_ctx = options.ContextLength, num_predict = options.OutputTokens,
                     temperature = options.Temperature, seed = options.Seed, top_k = options.TopK, top_p = options.TopP,
                     presence_penalty = options.PresencePenalty }
-            }, ct);
+            });
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
             if (!response.IsSuccessStatusCode)
+            {
+                if (response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.RequestEntityTooLarge)
+                {
+                    using var body = new StreamReader(await response.Content.ReadAsStreamAsync(ct));
+                    var bounded = new char[2048];
+                    var count = await body.ReadBlockAsync(bounded.AsMemory(), ct);
+                    var diagnostic = new string(bounded, 0, count);
+                    if (diagnostic.Contains("prompt is longer than the context length", StringComparison.OrdinalIgnoreCase) ||
+                        diagnostic.Contains("prompt exceeds the available context", StringComparison.OrdinalIgnoreCase))
+                        throw new DevelopmentContextLimit();
+                }
                 throw new DevelopmentModelFailure($"model error (HTTP {(int)response.StatusCode})");
+            }
             var data = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken: ct);
             if (data.ValueKind != JsonValueKind.Object || !data.TryGetProperty("message", out var message) ||
                 Field(message, "role") != "assistant")

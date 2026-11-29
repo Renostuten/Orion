@@ -14,10 +14,13 @@ public interface IDevelopmentSandbox : IDevelopmentEnvironment
     Task<byte[]> Archive(ApprovedRepository repository, string commit, CancellationToken ct);
     Task Open(Guid id, DevelopmentSpec spec, byte[] archive, CancellationToken ct);
     Task<ProcessOutput> Shell(Guid id, string command, CancellationToken ct);
+    Task<ProcessOutput> EditTool(Guid id, string name, JsonElement arguments, CancellationToken ct);
     Task<string> InspectChanges(Guid id, CancellationToken ct);
     Task<long?> PeakMemory(Guid id, CancellationToken ct);
     Task Freeze(Guid id, CancellationToken ct);
     Task<string> Capture(Guid id, CancellationToken ct);
+    Task<string> VerifyCandidate(Guid id, DevelopmentSpec spec, byte[] archive, string[] checks,
+        Func<VerificationCheck, Task> report, CancellationToken ct);
     Task<ProcessOutput> Verify(Guid id, DevelopmentSpec spec, byte[] archive, string check, CancellationToken ct);
     Task<bool> Stop(Guid id, CancellationToken ct);
 }
@@ -45,8 +48,8 @@ public sealed class DockerDevelopmentSandbox(IConfiguration config) : IDevelopme
     public async Task<SandboxImages> ResolveImages(string? baseline, CancellationToken ct)
     {
         await CheckDaemon(ct);
-        return new(await InspectImage(config["Developer:Image"] ?? "orion-developer:0.2", "agent", baseline, ct),
-            await InspectImage(config["Developer:EvaluatorImage"] ?? "orion-developer-evaluator:0.2", "evaluator", baseline, ct));
+        return new(await InspectImage(config["Developer:Image"] ?? "orion-developer:0.3", "agent", baseline, ct),
+            await InspectImage(config["Developer:EvaluatorImage"] ?? "orion-developer-evaluator:0.3", "evaluator", baseline, ct));
     }
 
     private async Task CheckDaemon(CancellationToken ct)
@@ -87,12 +90,13 @@ public sealed class DockerDevelopmentSandbox(IConfiguration config) : IDevelopme
             if (OllamaDevelopment.Field(details, "Id") is { } id && ImageId(id) &&
                 details.TryGetProperty("Config", out var settings) && settings.TryGetProperty("Labels", out var labels) &&
                 OllamaDevelopment.Field(labels, "org.orion.developer.role") == role &&
+                OllamaDevelopment.Field(labels, "org.orion.developer.protocol") == "3" &&
                 (baseline is null || OllamaDevelopment.Field(labels, "org.orion.developer.baseline") == baseline) &&
                 (!settings.TryGetProperty("Volumes", out var volumes) || volumes.ValueKind == JsonValueKind.Null ||
                     volumes.ValueKind == JsonValueKind.Object && !volumes.EnumerateObject().Any()))
                 return id;
         }
-        throw new ValidationFailure("Prepare the local developer images for the pinned benchmark baseline.");
+        throw new ValidationFailure("Prepare the current local developer images for the pinned benchmark baseline.");
     }
 
     public async Task<byte[]> Archive(ApprovedRepository repository, string commit, CancellationToken ct)
@@ -171,25 +175,43 @@ public sealed class DockerDevelopmentSandbox(IConfiguration config) : IDevelopme
         await Prepare(id, "agent", archive, ct);
     }
 
-    public Task<ProcessOutput> Shell(Guid id, string command, CancellationToken ct) =>
-        Docker(["exec", "-w", "/work/repo", Name(id, "agent"), "timeout", "--kill-after=2s", "90s", "/bin/sh", "-c", command], null, 20000, ct);
+    public async Task<ProcessOutput> Shell(Guid id, string command, CancellationToken ct) =>
+        AgentOutput(await Docker(["exec", "-w", "/work/repo", Name(id, "agent"), "timeout", "--kill-after=2s", "90s",
+            "/bin/sh", "-c", command], null, 20000, ct));
 
-    public async Task<string> InspectChanges(Guid id, CancellationToken ct)
+    public async Task<ProcessOutput> EditTool(Guid id, string name, JsonElement arguments, CancellationToken ct) =>
+        AgentOutput(await Docker(["exec", "-i", Name(id, "agent"), "timeout", "--kill-after=2s", "15s",
+            "python3", "/opt/orion/runner.py", "workspace", name], JsonSerializer.SerializeToUtf8Bytes(arguments), 20000, ct));
+
+    private static ProcessOutput AgentOutput(ProcessOutput output)
+    {
+        if (output.ExitCode != 0 && (output.Error.StartsWith("Error response from daemon:", StringComparison.Ordinal) ||
+            output.Error.StartsWith("OCI runtime exec failed:", StringComparison.Ordinal)))
+            throw new DevelopmentFailure("The Docker daemon could not execute a workspace operation.");
+        return output;
+    }
+
+    public Task<string> InspectChanges(Guid id, CancellationToken ct) =>
+        WithPausedAgent(id, () => Capture(id, "capture", ["timeout", "--kill-after=1s", "10s"], ct), ct);
+
+    private async Task<string> WithPausedAgent(Guid id, Func<Task<string>> action, CancellationToken ct)
     {
         var agent = Name(id, "agent");
         // Compare against the capture container's own baseline while workspace writers are stopped.
-        await Require(["pause", agent], ct);
+        var paused = false;
         try
         {
-            return await Capture(id, ["timeout", "--kill-after=1s", "10s"], ct);
+            await Require(["pause", agent], ct);
+            paused = true;
+            return await action();
         }
         finally
         {
-            // On cancellation, Freeze removes the paused container before final capture.
-            if (!ct.IsCancellationRequested)
+            if (paused || ct.IsCancellationRequested)
             {
                 using var resume = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                 try { await Require(["unpause", agent], resume.Token); }
+                catch (Exception ex) when (ct.IsCancellationRequested && ex is DevelopmentFailure or OperationCanceledException) { }
                 catch (OperationCanceledException) { throw new DevelopmentFailure("The agent sandbox could not be resumed."); }
             }
         }
@@ -207,16 +229,53 @@ public sealed class DockerDevelopmentSandbox(IConfiguration config) : IDevelopme
             throw new DevelopmentFailure("The agent sandbox could not be stopped before verification.");
     }
 
-    public Task<string> Capture(Guid id, CancellationToken ct) => Capture(id, [], ct);
+    public Task<string> Capture(Guid id, CancellationToken ct) => Capture(id, "capture", [], ct);
 
-    private async Task<string> Capture(Guid id, string[] deadline, CancellationToken ct)
+    private async Task<string> Capture(Guid id, string role, string[] deadline, CancellationToken ct)
     {
         // A cancelled Docker client may leave its exec process running. Serialize access to the scratch checkout.
-        var result = await Docker(["exec", Name(id, "capture"), "flock", "/tmp/orion-capture.lock", .. deadline,
+        var result = await Docker(["exec", Name(id, role), "flock", "/tmp/orion-capture.lock", .. deadline,
             "python3", "/opt/orion/runner.py", "capture"], null, 8_000_000, ct);
         if (result.ExitCode != 0 || result.Truncated)
             throw new DevelopmentFailure("The isolated workspace could not be captured within artifact limits.");
         return result.Output;
+    }
+
+    public async Task<string> VerifyCandidate(Guid id, DevelopmentSpec spec, byte[] archive, string[] checks,
+        Func<VerificationCheck, Task> report, CancellationToken ct)
+    {
+        if (checks.Length == 0 || checks.Any(check => check is not ("backend-build" or "frontend-build" or "candidate-tests")))
+            throw new DevelopmentFailure("An unsupported candidate verification command was requested.");
+
+        const string role = "candidate";
+        try
+        {
+            // The agent image has cached dependencies and no independent tests or fixtures.
+            await Start(id, spec, role, ct);
+            await Prepare(id, role, archive, ct);
+            var snapshot = await WithPausedAgent(id, () => Capture(id, role, [], ct), ct);
+            var backendFailed = false;
+            foreach (var check in checks)
+            {
+                if (check == "candidate-tests" && backendFailed)
+                    continue;
+                var output = await Docker(["exec", Name(id, role), "python3", "/opt/orion/runner.py", "candidate-check", check],
+                    null, 160000, ct);
+                if (output.ExitCode != 0 || output.Truncated ||
+                    JsonSerializer.Deserialize<VerificationCheck>(output.Output, DevelopmentCatalog.Json) is not { } item ||
+                    item.Name != check || item.ExitCode is null || item.Passed != (item.ExitCode == 0) || item.Output is null)
+                    throw new DevelopmentFailure("Candidate verification could not report a result.");
+                await report(item);
+                backendFailed |= check == "backend-build" && !item.Passed;
+            }
+            return snapshot;
+        }
+        finally
+        {
+            using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            if (!await RemoveContainer(Name(id, role), cleanup.Token))
+                throw new DevelopmentFailure("The candidate verification sandbox could not be removed.");
+        }
     }
 
     public async Task<ProcessOutput> Verify(Guid id, DevelopmentSpec spec, byte[] archive, string check, CancellationToken ct)
@@ -241,7 +300,7 @@ public sealed class DockerDevelopmentSandbox(IConfiguration config) : IDevelopme
     public async Task<bool> Stop(Guid id, CancellationToken ct)
     {
         await CheckDaemon(ct);
-        foreach (var role in new[] { "agent", "verify", "capture" })
+        foreach (var role in new[] { "agent", "candidate", "verify", "capture" })
         {
             if (!await RemoveContainer(Name(id, role), ct))
                 return false;
@@ -264,7 +323,8 @@ public sealed class DockerDevelopmentSandbox(IConfiguration config) : IDevelopme
             "--ipc=none", "--init", "--log-driver=none", "--entrypoint=/bin/sleep",
             $"--pids-limit={limits.Pids}", $"--cpus={limits.Cpus}", $"--memory={memory}", $"--memory-swap={memory}",
             "--tmpfs", "/tmp:rw,nosuid,nodev,exec,mode=1777,size=1536m",
-            "--mount", $"type=volume,src={Volume(id)},{mount}", role == "agent" ? spec.Images.Agent : spec.Images.Evaluator, "infinity"], ct);
+            "--mount", $"type=volume,src={Volume(id)},{mount}",
+            role == "verify" ? spec.Images.Evaluator : spec.Images.Agent, "infinity"], ct);
     }
 
     private async Task Prepare(Guid id, string role, byte[] archive, CancellationToken ct)

@@ -58,7 +58,11 @@ try {
         commit = $catalog.commit
         model = 'qwen3.5:9b'
         timeoutSeconds = 360
-        instructions = 'Inspect README.md in this repository. Append exactly one line containing ORION_DEVELOPER_SMOKE_02 to that file. Do not alter other tracked files. Verify the resulting diff with git diff and summarize.'
+        instructions = @'
+Use list_files with {"path":""} to explore the repository. Read the first lines of README.md using read_file.
+Use replace_text to replace "# ORION\n\n" with "# ORION\n\nORION_DEVELOPER_SMOKE_02\n\n" in README.md. Alter only README.md.
+Run git diff --check using shell, then inspect the patch using git_diff. Summarize the edit and the result of git diff --check.
+'@
     }
     try {
         $queued = Invoke-RestMethod "$base/api/developer/runs" -Method Post -ContentType 'application/json' -Headers $headers -WebSession $session -Body ($payload | ConvertTo-Json)
@@ -84,21 +88,30 @@ try {
             $last = $activity
         }
     } while ($detail.run.status -in @('Queued', 'Running') -and -not $process.HasExited -and [DateTimeOffset]::UtcNow -lt $deadline)
+    $expectedTools = @('list_files', 'read_file', 'replace_text', 'shell', 'git_diff')
+    $missingTools = @($expectedTools | Where-Object { ($detail.logs.message -join "`n") -notmatch "\b$_ exit 0\b" })
     if ($detail.run.outcome -ne 'ManualReviewRequired' -or $detail.result.changes.files.Count -ne 1 -or
         $detail.result.changes.files[0] -ne 'README.md' -or $detail.result.changes.diff -notmatch '\+ORION_DEVELOPER_SMOKE_02' -or
         @($detail.result.checks | Where-Object { -not $_.passed }).Count -gt 0 -or $detail.result.checks.Count -ne 3 -or
-        $detail.result.totalTokens -le 0) {
+        $detail.result.totalTokens -le 0 -or $detail.result.codingVerification[-1].status -ne 'Passed' -or
+        $detail.result.coding.rejectedToolBatches -ne 0 -or $missingTools.Count -gt 0 -or
+        $detail.result.output -notmatch 'git diff --check') {
         foreach ($log in $detail.logs) { Write-Host $log.message }
         foreach ($check in $detail.result.checks) {
             if (-not $check.passed) { Write-Host $check.output }
         }
-        throw "The coding smoke test did not produce the expected evidence. $($detail.run.error)"
+        throw "The coding smoke test did not produce the expected evidence. Missing tools: $($missingTools -join ', '). $($detail.run.error)"
     }
     [pscustomobject]@{
         Model = $detail.run.spec.model.name
+        Ollama = $detail.result.ollamaVersion
+        Agent = $detail.result.agent
         Outcome = $detail.run.outcome
         Context = $detail.result.actualContextLength
         Tokens = $detail.result.totalTokens
+        Turns = $detail.result.coding.turn
+        RejectedBatches = $detail.result.coding.rejectedToolBatches
+        Tools = $expectedTools -join ', '
         Files = $detail.result.changes.files -join ', '
         Checks = $detail.result.checks.name -join ', '
     }
@@ -118,7 +131,7 @@ try {
     if ($process -and -not $process.HasExited) { Stop-Process -Id $process.Id -Force }
     if ($id) {
         $runKey = ([Guid] $id).ToString('N')
-        foreach ($role in @('agent', 'verify', 'capture')) {
+        foreach ($role in @('agent', 'candidate', 'verify', 'capture')) {
             $container = "orion-dev-$runKey-$role"
             if (docker ps -aq --filter "name=^/$container$") { docker rm -f $container | Out-Null }
         }

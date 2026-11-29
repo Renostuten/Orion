@@ -4,19 +4,30 @@ namespace Orion.Application;
 
 public enum DevelopmentOutcome { Passed, PartiallyPassed, Failed, TimedOut, Cancelled, InfrastructureError, ManualReviewRequired }
 [JsonConverter(typeof(JsonStringEnumConverter<CodingTermination>))]
-public enum CodingTermination { Completed, TurnBudgetExhausted, NoProgress, ModelError, InfrastructureError, Interrupted }
+public enum CodingTermination
+{
+    Completed, TurnBudgetExhausted, NoProgress, ModelError, InfrastructureError, Interrupted,
+    ContextBudgetExhausted, CodingTimeBudgetExhausted, VerificationFailed, VerificationTimedOut, VerificationInvalidated,
+    VerificationBudgetExhausted, ToolCallsRejected
+}
 public sealed record WorkspaceChanges(string[] Files, string[] Prohibited, string Diff, bool DiffTruncated,
-    string[]? RemovedTestLines = null);
+    string[]? RemovedTestLines = null, string? SnapshotDigest = null);
 public sealed record VerificationCheck(string Name, bool Passed, int? ExitCode, string Output);
 public sealed record FunctionalChecks(VerificationCheck[] Checks);
 public sealed record DevelopmentReview(DevelopmentOutcome Outcome, string Notes, DateTimeOffset Timestamp);
+public sealed record CodingDiagnostics(int Turn, int RemainingTurns, int ReservedTurns, long? EstimatedPromptTokens = null,
+    long? ReportedPromptTokens = null, double? ContextUtilization = null, int Compactions = 0, int OmittedRounds = 0,
+    int GenerationLimitHits = 0, int ToolFailures = 0, int RepairAttempts = 0, int? MeasuredTurn = null,
+    int RejectedToolBatches = 0);
+public sealed record CodingVerification(int Attempt, string Status, VerificationCheck[] Checks);
 public sealed record DevelopmentResult(DevelopmentOutcome? Outcome = null, string? Output = null, WorkspaceChanges? Changes = null,
     VerificationCheck[]? Checks = null, long? InputTokens = null, long? OutputTokens = null, long? TotalTokens = null,
     double? TokensPerSecond = null, long? PeakVramMiB = null, long? PeakSandboxMemoryBytes = null,
     string? Gpu = null, int? GpuTotalMiB = null, string? OllamaVersion = null, int? ActualContextLength = null,
     string? ProcessorArchitecture = null, int? LogicalProcessors = null, long? HostMemoryBytes = null,
     string? ReviewReason = null, DevelopmentReview? Review = null, string? Agent = null,
-    CodingTermination? CodingTermination = null, string? VerificationSkippedReason = null);
+    CodingTermination? CodingTermination = null, string? VerificationSkippedReason = null,
+    CodingDiagnostics? Coding = null, CodingVerification[]? CodingVerification = null);
 public sealed record DevelopmentSummary(DevelopmentOutcome? Outcome, int? Files, long? TotalTokens,
     int ChecksPassed, int ChecksTotal, long? PeakVramMiB, long? PeakSandboxMemoryBytes, string? Gpu,
     int? GpuTotalMiB, string? OllamaVersion, int? ActualContextLength, string? ProcessorArchitecture,
@@ -37,20 +48,29 @@ public static class BenchmarkEvaluation
     public static (DevelopmentOutcome Outcome, string? Reason) Evaluate(BenchmarkTask? task,
         WorkspaceChanges changes, IReadOnlyList<VerificationCheck> checks, CodingTermination termination, bool readOnly = false)
     {
+        const string toolRejection = "The coding agent repeatedly sent tool calls that failed validation.";
         readOnly = task is null && readOnly;
         if (Prohibited(task, changes).Length > 0)
             return (DevelopmentOutcome.Failed, "The submission contains prohibited changes.");
         if (readOnly && changes.Files.Length != 0)
             return (DevelopmentOutcome.Failed, "The read-only task changed the workspace.");
         if (!readOnly && changes.Files.Length == 0)
-            return (DevelopmentOutcome.Failed, "The agent produced no source changes.");
+            return (DevelopmentOutcome.Failed, termination == CodingTermination.ToolCallsRejected ? toolRejection : "The agent produced no source changes.");
         if (checks.Any(c => !c.Passed && c.Name is "backend-build" or "baseline-tests" or "candidate-tests" or "frontend-build"))
             return (DevelopmentOutcome.Failed, "A build or regression test failed.");
+        if (termination == CodingTermination.VerificationFailed)
+            return (DevelopmentOutcome.Failed, "The candidate still failed a build or regression test after the coding verification stage.");
         if (termination != CodingTermination.Completed)
             return (readOnly ? DevelopmentOutcome.Failed : DevelopmentOutcome.PartiallyPassed, termination switch
             {
                 CodingTermination.TurnBudgetExhausted => "The coding agent exhausted its turn budget.",
+                CodingTermination.ContextBudgetExhausted => "The prompt could not fit with the reserved generation budget.",
+                CodingTermination.CodingTimeBudgetExhausted => "The coding stage reached its time budget.",
+                CodingTermination.VerificationTimedOut => "Candidate verification reached its time budget.",
+                CodingTermination.VerificationInvalidated => "The workspace changed after candidate verification.",
+                CodingTermination.VerificationBudgetExhausted => "The latest workspace changes exceeded the candidate verification attempt budget.",
                 CodingTermination.NoProgress => "The coding agent stopped after repeated turns without progress.",
+                CodingTermination.ToolCallsRejected => toolRejection,
                 CodingTermination.ModelError => "Ollama could not complete a coding turn.",
                 _ => "The coding agent did not complete."
             });
