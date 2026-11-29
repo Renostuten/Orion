@@ -3,7 +3,7 @@ using Orion.Domain;
 namespace Orion.Application;
 
 public sealed record ProviderProgress(string? Message = null, string? RemoteId = null, string? Phase = null,
-    string? Result = null, string? Summary = null);
+    string? Result = null, string? Summary = null, bool CancelQueuedDevelopmentBatch = false);
 public sealed record ProviderResult(string Output, string? Model = null, string? Usage = null, bool Successful = true, string? Error = null);
 public sealed class DevelopmentFailure(string message) : Exception(message);
 

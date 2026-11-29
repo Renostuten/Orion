@@ -6,7 +6,7 @@ using Orion.Domain;
 namespace Orion.Infrastructure;
 
 public sealed class LocalDevelopmentProvider(DevelopmentCatalog catalog, IDevelopmentSandbox sandbox,
-    IDevelopmentInference inference, TimeProvider? timeProvider = null) : IExecutionProvider
+    IDevelopmentInference inference, TimeProvider? timeProvider = null, ICodexProcessFactory? codex = null) : IExecutionProvider
 {
     public bool Handles(TaskKind kind) => kind == TaskKind.LocalDevelopment;
 
@@ -16,36 +16,49 @@ public sealed class LocalDevelopmentProvider(DevelopmentCatalog catalog, IDevelo
         var clock = timeProvider ?? TimeProvider.System;
         var startedAt = clock.GetTimestamp();
         var spec = JsonSerializer.Deserialize<DevelopmentSpec>(run.DeveloperSpec!, DevelopmentCatalog.Json)!;
+        var native = spec.Harness is null or DevelopmentHarness.Native;
+        var hosted = spec.Harness == DevelopmentHarness.CodexHosted;
         var readOnly = spec.Benchmark is null && spec.ReadOnly;
         var result = new DevelopmentResult(ProcessorArchitecture: RuntimeInformation.OSArchitecture.ToString(),
-            LogicalProcessors: Environment.ProcessorCount, HostMemoryBytes: SystemStatus.TotalPhysicalMemory(), Agent: DevelopmentCatalog.Agent);
+            LogicalProcessors: Environment.ProcessorCount, HostMemoryBytes: SystemStatus.TotalPhysicalMemory(),
+            Agent: native ? DevelopmentCatalog.Agent : spec.Agent);
         using var telemetryDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var telemetry = new GpuTelemetry();
         var sample = telemetry.Sample(telemetryDeadline.Token);
         var admitted = false;
+        string? submissionRejection = null;
         try
         {
-            result = result with { OllamaVersion = await inference.Version(ct) };
             if (!catalog.Enabled)
                 throw new DevelopmentFailure("Local development is disabled.");
-            if (!(await inference.List(ct)).Any(m => m.Name == spec.Model.Name && m.Digest == spec.Model.Digest))
+            if (!native && (codex is null || spec.Codex is null ||
+                spec.Harness is not (DevelopmentHarness.CodexLocal or DevelopmentHarness.CodexHosted)))
+                throw new DevelopmentFailure("The queued coding harness is unavailable.");
+            if (!hosted)
+                result = result with { OllamaVersion = await inference.Version(ct) };
+            if (!hosted && !(await inference.List(ct)).Any(m => m.Name == spec.Model.Name && m.Digest == spec.Model.Digest))
                 throw new DevelopmentFailure("The queued local model or its pinned digest is no longer installed.");
+            if (spec.Harness == DevelopmentHarness.CodexLocal && !await inference.SupportsTools(spec.Model.Name, ct))
+                throw new DevelopmentFailure("The queued Ollama model no longer advertises tool calling.");
             var source = catalog.Repository(spec.Repository);
             await Publish("Preparing workspace", "Creating a snapshot from the pinned commit.");
             var archive = await sandbox.Archive(source, spec.Commit, ct);
             await admit();
             admitted = true;
             await sandbox.Open(run.Id, spec, archive, ct);
-            var coding = new LocalCodingSession(spec, run.Id, run.Instructions, readOnly, archive, sandbox, inference,
-                clock, startedAt, run.TimeoutSeconds, result, async (update, phase, message) =>
-                {
-                    result = update;
-                    await Publish(phase, message);
-                });
+            ICodingSession coding = native
+                ? new LocalCodingSession(spec, run.Id, run.Instructions, readOnly, archive, sandbox, inference,
+                    clock, startedAt, run.TimeoutSeconds, result, UpdateCoding)
+                : new CodexCodingSession(spec, run.Id, run.Instructions, readOnly, sandbox, codex!,
+                    clock, startedAt, run.TimeoutSeconds, result, UpdateCoding);
             try
             {
                 var termination = await coding.Run(ct);
                 result = result with { CodingTermination = termination };
+                if (hosted && termination is (CodingTermination.ProviderRateLimited or CodingTermination.ProviderAuthenticationFailed))
+                    await Publish(message: "The hosted provider stopped this run. Cancelling any remaining queued tasks in its suite.", cancelBatch: true);
+                if (!native && !hosted && termination != CodingTermination.CodingTimeBudgetExhausted)
+                    result = result with { ActualContextLength = await inference.LoadedContext(spec.Model.Name, ct) };
             }
             finally
             {
@@ -58,7 +71,10 @@ public sealed class LocalDevelopmentProvider(DevelopmentCatalog catalog, IDevelo
                     catch (Exception ex) when (ex is DevelopmentFailure or OperationCanceledException or System.ComponentModel.Win32Exception) { }
                     await sandbox.Freeze(run.Id, capture.Token);
                     var changes = ReadChanges(await sandbox.Capture(run.Id, capture.Token));
-                    result = result with { Changes = changes with { Prohibited = BenchmarkEvaluation.Prohibited(spec.Benchmark, changes) } };
+                    var rejected = BenchmarkEvaluation.Prohibited(spec.Benchmark, changes);
+                    if (rejected.Length > 0)
+                        submissionRejection = BenchmarkEvaluation.RejectionReason(spec.Benchmark, changes);
+                    result = result with { Changes = changes with { Prohibited = rejected } };
                     await Publish("Workspace captured", $"Captured {changes.Files.Length} changed files.");
                 }
                 catch (Exception) when (ct.IsCancellationRequested) { }
@@ -74,8 +90,8 @@ public sealed class LocalDevelopmentProvider(DevelopmentCatalog catalog, IDevelo
                 await Publish(message: "The final captured workspace differs from the candidate verification snapshot.");
             }
             var checks = new List<VerificationCheck>();
-            var skip = captured.Prohibited.Length != 0 ? "The submission contains prohibited changes." :
-                spec.Benchmark is not null && captured.Files.Length == 0 ? "The captured workspace has no changes and the benchmark requires changes." : null;
+            var skip = submissionRejection ?? (spec.Benchmark is not null && captured.Files.Length == 0
+                ? "The captured workspace has no changes and the benchmark requires changes." : null);
             if (skip is not null && spec.Verification.Length > 0)
             {
                 result = result with { VerificationSkippedReason = skip };
@@ -103,6 +119,7 @@ public sealed class LocalDevelopmentProvider(DevelopmentCatalog catalog, IDevelo
                 }
             }
             var (outcome, reason) = BenchmarkEvaluation.Evaluate(spec.Benchmark, captured, checks, result.CodingTermination!.Value, readOnly);
+            reason = submissionRejection ?? reason;
             result = result with { Outcome = outcome, ReviewReason = reason };
             var successful = outcome is DevelopmentOutcome.Passed or DevelopmentOutcome.ManualReviewRequired;
             return new(result.Output ?? "", spec.Model.Name, Successful: successful, Error: successful ? null : reason);
@@ -133,16 +150,31 @@ public sealed class LocalDevelopmentProvider(DevelopmentCatalog catalog, IDevelo
             }
         }
 
-        Task Publish(string? phase = null, string? message = null) =>
+        Task UpdateCoding(DevelopmentResult update, string? phase, string? message)
+        {
+            result = update;
+            return Publish(phase, message);
+        }
+
+        Task Publish(string? phase = null, string? message = null, bool cancelBatch = false) =>
             progress(new(message, Phase: phase, Result: JsonSerializer.Serialize(result, DevelopmentCatalog.Json),
-                Summary: JsonSerializer.Serialize(DevelopmentSummary.From(result), DevelopmentCatalog.Json)));
+                Summary: JsonSerializer.Serialize(DevelopmentSummary.From(result), DevelopmentCatalog.Json),
+                CancelQueuedDevelopmentBatch: cancelBatch));
     }
 
     public async Task<bool> Stop(AutomationExecution run, CancellationToken ct)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(9));
-        try { return await sandbox.Stop(run.Id, deadline.Token); }
+        try
+        {
+            if (!await sandbox.Stop(run.Id, deadline.Token))
+                return false;
+            var spec = JsonSerializer.Deserialize<DevelopmentSpec>(run.DeveloperSpec!, DevelopmentCatalog.Json);
+            if (spec?.Codex is not null)
+                codex?.Cleanup(run.Id);
+            return true;
+        }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return false; }
     }
 

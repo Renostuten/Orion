@@ -500,7 +500,7 @@ public sealed class DevelopmentTests
         Assert.Equal(123, turn.InputTokens);
         Assert.Equal(4096, turn.OutputTokens);
         Assert.Equal(1000000, turn.GenerationNs);
-        Assert.Equal(spec.Inference.OutputTokens, handler.Request.GetProperty("options").GetProperty("num_predict").GetInt32());
+        Assert.Equal(spec.Inference!.OutputTokens, handler.Request.GetProperty("options").GetProperty("num_predict").GetInt32());
         Assert.Equal(spec.Inference.Think, handler.Request.GetProperty("think").GetBoolean());
         Assert.False(handler.Request.GetProperty("truncate").GetBoolean());
         Assert.False(handler.Request.GetProperty("shift").GetBoolean());
@@ -565,7 +565,7 @@ public sealed class DevelopmentTests
     public async Task ExtendedGenerationLimitIsRespectedAndRecorded()
     {
         var spec = Spec("B01");
-        spec = spec with { Profile = "extended", Inference = spec.Inference with { OutputTokens = 8192 },
+        spec = spec with { Profile = "extended", Inference = spec.Inference! with { OutputTokens = 8192 },
             Limits = spec.Limits with { Turns = 100, OutputTokens = 8192 } };
         var inference = new FakeInference(Shell("edit the test") with { DoneReason = null, OutputTokens = 4096 },
             Shell("ignore clipped edit") with { DoneReason = null, OutputTokens = 8192 }, Text("ORION_COMPLETE\nFinished."));
@@ -702,6 +702,189 @@ public sealed class DevelopmentTests
         Assert.Equal(DevelopmentOutcome.ManualReviewRequired, BenchmarkEvaluation.Evaluate(Spec("B02").Benchmark, changes, checks, CodingTermination.Completed).Outcome);
     }
 
+    [Fact]
+    public void BenchmarkRejectionNamesTheIneligibleFileAndScope()
+    {
+        var changes = new WorkspaceChanges(["dummy.txt"], [], "patch", false);
+        var (outcome, reason) = BenchmarkEvaluation.Evaluate(Spec("B03").Benchmark, changes, [], CodingTermination.Completed);
+        Assert.Equal(DevelopmentOutcome.Failed, outcome);
+        Assert.Contains("eligible source and C# test files", reason);
+        Assert.Contains("dummy.txt", reason);
+    }
+
+    [Fact]
+    public async Task CodexLocalUsesOnlyTheSandboxAndTheSameIndependentEvaluator()
+    {
+        var spec = CodexSpec();
+        var process = CodexFixture(spec, """
+            {"id":10,"method":"command/exec","params":{"command":["private_host_command"]}}
+            {"id":11,"method":"item/tool/call","params":{"threadId":"wrong","turnId":"turn","tool":"shell","arguments":{"command":"private_host_command"}}}
+            {"id":12,"method":"item/tool/call","params":{"threadId":"thread","turnId":"turn","tool":"list_files","arguments":{"path":""}}}
+            {"id":13,"method":"item/tool/call","params":{"threadId":"thread","turnId":"turn","tool":"shell","arguments":{"command":"edit the test"}}}
+            {"method":"thread/tokenUsage/updated","params":{"threadId":"thread","turnId":"turn","tokenUsage":{"modelContextWindow":60000,"total":{"inputTokens":100,"outputTokens":50,"totalTokens":150,"cachedInputTokens":30,"reasoningOutputTokens":10}}}}
+            {"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"agentMessage","text":"App-server summary."}}}
+            {"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}
+            """);
+        var sandbox = new FakeSandbox();
+        var inference = new FakeInference();
+        var (execution, result, progress) = await Run(inference, sandbox, spec, codex: process);
+
+        Assert.True(execution.Successful);
+        Assert.Equal(CodingTermination.Completed, result.CodingTermination);
+        Assert.Equal(spec.Agent, result.Agent);
+        Assert.Equal("App-server summary.", result.Output);
+        Assert.Equal(150, result.TotalTokens);
+        Assert.Equal(60000, result.Codex!.ReportedContextWindow);
+        Assert.Equal(2, result.Codex.ToolCalls);
+        Assert.Equal(30, result.Codex.CachedInputTokens);
+        Assert.Equal("edit the test", Assert.Single(sandbox.Commands));
+        Assert.Empty(Assert.Single(sandbox.Edits).Arguments.EnumerateObject());
+        Assert.Equal(spec.Verification, sandbox.Verifications);
+        Assert.DoesNotContain(progress, p => p.Message?.Contains("private_host_command") == true);
+        Assert.Empty(inference.Prompts);
+        Assert.True(process.Disposed && sandbox.Frozen && sandbox.Stopped);
+        var thread = process.Requests.Single(r => Field(r, "method") == "thread/start").GetProperty("params");
+        Assert.Equal("orion_ollama", Field(thread, "modelProvider"));
+        Assert.Equal(Model.Name, Field(thread, "model"));
+        Assert.False(thread.GetProperty("allowProviderModelFallback").GetBoolean());
+        Assert.Empty(thread.GetProperty("environments").EnumerateArray());
+        Assert.Equal("read-only", Field(thread, "sandbox"));
+        Assert.Equal(2, process.Requests.Count(r => r.TryGetProperty("error", out _)));
+    }
+
+    [Theory]
+    [InlineData("openai", "[]", "[]")]
+    [InlineData("orion_ollama", """[{"environmentId":"local"}]""", "[]")]
+    [InlineData("orion_ollama", "[]", """[{"name":"unexpected"}]""")]
+    public async Task CodexRefusesProviderFallbackAndUnexpectedIntegrationsBeforeSendingPrompt(string provider, string environments, string mcp)
+    {
+        var spec = CodexSpec();
+        var process = CodexFixture(spec, "", provider, environments, mcp);
+        var sandbox = new FakeSandbox();
+        var coding = new LocalDevelopmentProvider(new DevelopmentCatalog(Configuration("fixture")), sandbox, new FakeInference(), codex: process);
+        var progress = new List<ProviderProgress>();
+        await Assert.ThrowsAsync<DevelopmentFailure>(() => coding.Run(Execution(spec), () => Task.CompletedTask,
+            Observer(progress), CancellationToken.None));
+        Assert.DoesNotContain(process.Requests, r => Field(r, "method") == "turn/start");
+        Assert.Empty(sandbox.Commands);
+        Assert.Equal(CodingTermination.InfrastructureError, Result(progress).CodingTermination);
+        Assert.True(process.Disposed && sandbox.Stopped);
+    }
+
+    [Theory]
+    [InlineData(""""{"responseStreamConnectionFailed":{"httpStatusCode":429}}"""", CodingTermination.ProviderRateLimited)]
+    [InlineData("\"usageLimitExceeded\"", CodingTermination.ProviderRateLimited)]
+    [InlineData("\"unauthorized\"", CodingTermination.ProviderAuthenticationFailed)]
+    public async Task HostedProviderErrorsStopTheSuiteAndPreserveItsPartialPatch(string error, CodingTermination reason)
+    {
+        var spec = CodexSpec(hosted: true);
+        var process = CodexFixture(spec, $$$$"""
+            {"id":10,"method":"item/tool/call","params":{"threadId":"thread","turnId":"turn","tool":"shell","arguments":{"command":"edit the test"}}}
+            {"method":"error","params":{"threadId":"thread","turnId":"turn","willRetry":true,"error":{"codexErrorInfo":{{{{error}}}},"message":"secret upstream body"}}}
+            """);
+        var sandbox = new FakeSandbox();
+        var (execution, result, progress) = await Run(new FakeInference(), sandbox, spec, codex: process);
+
+        Assert.False(execution.Successful);
+        Assert.Equal(reason, result.CodingTermination);
+        Assert.Equal(DevelopmentOutcome.Failed, result.Outcome);
+        Assert.Single(result.Changes!.Files);
+        Assert.Equal(spec.Verification, sandbox.Verifications);
+        Assert.Contains(progress, p => p.CancelQueuedDevelopmentBatch);
+        Assert.DoesNotContain(progress, p => p.Message?.Contains("secret upstream body") == true ||
+            p.Result?.Contains("secret upstream body") == true);
+        Assert.True(process.Disposed && sandbox.Stopped);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CodexCancellationAndDeadlinesDisposeTheProcessAndKeepEdits(bool userCancellation)
+    {
+        var spec = CodexSpec();
+        var process = CodexFixture(spec, """
+            {"id":10,"method":"item/tool/call","params":{"threadId":"thread","turnId":"turn","tool":"shell","arguments":{"command":"edit the test"}}}
+            """);
+        var sandbox = new FakeSandbox();
+        using var cancellation = new CancellationTokenSource();
+        var progress = new List<ProviderProgress>();
+        var provider = new LocalDevelopmentProvider(new DevelopmentCatalog(Configuration("fixture")), sandbox, new FakeInference(), codex: process);
+        var task = provider.Run(Execution(spec, userCancellation ? 120 : 3), () => Task.CompletedTask, update =>
+        {
+            progress.Add(update);
+            if (userCancellation && update.Message == "Codex shell exited with code 0.")
+                cancellation.Cancel();
+            return Task.CompletedTask;
+        }, cancellation.Token);
+        if (userCancellation)
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task);
+        else
+            Assert.False((await task).Successful);
+
+        Assert.Equal(userCancellation ? CodingTermination.Interrupted : CodingTermination.CodingTimeBudgetExhausted, Result(progress).CodingTermination);
+        Assert.Single(Result(progress).Changes!.Files);
+        Assert.True(process.Disposed && sandbox.Frozen && sandbox.Stopped);
+    }
+
+    private static DevelopmentSpec CodexSpec(bool hosted = false)
+    {
+        var spec = Spec("B01");
+        return spec with
+        {
+            Harness = hosted ? DevelopmentHarness.CodexHosted : DevelopmentHarness.CodexLocal,
+            InferenceProvider = hosted ? "OpenAI" : "Ollama", Inference = null, Agent = $"Codex CLI {CodexCli.Version}",
+            Limits = spec.Limits with { Turns = 0, OutputTokens = 0 }, Profile = DevelopmentHarness.CodexProfile,
+            Model = hosted ? new("configured-hosted-model", null, null) : Model,
+            Codex = new(CodexCli.Version, "orion-codex-app-server/1", hosted ? "chatgpt" : "none", hosted, hosted ? null : 65536)
+        };
+    }
+
+    private static FakeCodexProcess CodexFixture(DevelopmentSpec spec, string events, string? provider = null,
+        string environments = "[]", string mcp = "[]")
+    {
+        var hosted = spec.Harness == DevelopmentHarness.CodexHosted;
+        provider ??= hosted ? "openai" : "orion_ollama";
+        var account = hosted ? """{"id":2,"result":{"account":{"type":"chatgpt"}}}""" : "";
+        var messages = $$$$"""
+            {"id":1,"result":{}}
+            {{{{account}}}}
+            {"id":3,"result":{"thread":{"id":"thread","ephemeral":true,"environments":{{{{environments}}}}},"model":"{{{{spec.Model.Name}}}}","modelProvider":"{{{{provider}}}}","approvalPolicy":"never","sandbox":{"type":"readOnly"}}}
+            {"id":5,"result":{"data":{{{{mcp}}}},"nextCursor":null}}
+            {"id":4,"result":{"turn":{"id":"turn"}}}
+            {{{{events}}}}
+            """;
+        return new(messages.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    private static string? Field(JsonElement value, string property) => OllamaDevelopment.Field(value, property);
+
+    private sealed class FakeCodexProcess(string[] replies) : ICodexProcessFactory, ICodexProcess
+    {
+        private int index;
+        public bool Disposed { get; private set; }
+        public List<JsonElement> Requests { get; } = [];
+        public Task<ICodexProcess> Open(Guid run, DevelopmentSpec spec, CancellationToken ct) => Task.FromResult<ICodexProcess>(this);
+        public Task Write(object message, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            Requests.Add(JsonSerializer.SerializeToElement(message, DevelopmentCatalog.Json));
+            return Task.CompletedTask;
+        }
+        public async Task<JsonElement?> Read(CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (index < replies.Length)
+                return JsonSerializer.Deserialize<JsonElement>(replies[index++]);
+            await Task.Delay(Timeout.Infinite, ct);
+            return null;
+        }
+        public ValueTask DisposeAsync()
+        {
+            Disposed = true;
+            return ValueTask.CompletedTask;
+        }
+    }
+
     private static IConfiguration Configuration(string path) => new ConfigurationBuilder().AddInMemoryCollection(
         new Dictionary<string, string?>
         {
@@ -733,9 +916,10 @@ public sealed class DevelopmentTests
         JsonSerializer.Serialize(spec, DevelopmentCatalog.Json), timeout, DateTimeOffset.UtcNow, spec.Benchmark?.Id);
 
     private static async Task<(ProviderResult Execution, DevelopmentResult Result, List<ProviderProgress> Progress)> Run(
-        FakeInference inference, FakeSandbox sandbox, DevelopmentSpec? spec = null, int timeout = 120, TimeProvider? clock = null)
+        FakeInference inference, FakeSandbox sandbox, DevelopmentSpec? spec = null, int timeout = 120, TimeProvider? clock = null,
+        ICodexProcessFactory? codex = null)
     {
-        var provider = new LocalDevelopmentProvider(new DevelopmentCatalog(Configuration("fixture")), sandbox, inference, clock);
+        var provider = new LocalDevelopmentProvider(new DevelopmentCatalog(Configuration("fixture")), sandbox, inference, clock, codex);
         var progress = new List<ProviderProgress>();
         var admissions = 0;
         var execution = await provider.Run(Execution(spec ?? Spec("B01"), timeout), () => { admissions++; return Task.CompletedTask; },

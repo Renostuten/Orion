@@ -1,6 +1,64 @@
 # Local development and benchmarks
 
-ORION runs repository-level development through installed Ollama models. Agent version `ORION Ollama tools/4` retains measurement-based context budgeting, targeted edits, and candidate verification with repair. It also handles empty optional repository scopes returned by Qwen. The authenticated Developer dashboard shows persisted attempt configuration, diagnostics, and evaluation evidence from the API.
+ORION runs repository-level development through its native Ollama harness or the official Codex CLI harness. The authenticated Developer dashboard shows persisted attempt configuration, diagnostics, and evaluation evidence from the API. All three modes use the same pinned snapshot, Docker limits, prohibited-change policy, and independent evaluator.
+
+## Coding harnesses
+
+| Mode | Inference | Resource profile |
+| --- | --- | --- |
+| ORION Native | An installed Ollama model by name and digest | Standard or Extended for benchmarks |
+| Codex Local | An installed Ollama model through its loopback OpenAI-compatible Responses endpoint | Codex CLI |
+| Codex Hosted | One explicitly configured OpenAI model with ChatGPT sign-in or an API key | Codex CLI. Hosted usage approval is required for every request. |
+
+ORION supports the validated Codex CLI **0.172.0** on Windows. It starts `codex --no-daemon app-server --listen stdio://` in an empty host directory with a private Codex home. App-server provides structured progress, model and provider confirmation, token use, and dynamic tool requests. The `exec --oss --local-provider ollama --json` interface can select Ollama, but the tested direct executor path carried the Windows working directory into the Linux environment. App-server lets ORION disable the CLI's built-in execution environment and register the six existing ORION workspace tools. [Codex app-server protocol](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/app-server/README.md) · [Codex CLI non-interactive execution](https://learn.chatgpt.com/docs/non-interactive-mode)
+
+The CLI has no shared daemon, personal configuration, local executor, MCP servers, search, plugins, hooks, connectors, or agent delegation. ORION checks the effective model, provider, approval policy and empty environment list before submitting the task. Each workspace tool runs through the same `--network=none` Docker sandbox as ORION Native. The CLI runs on the trusted host and performs inference. Command processes see only the disposable snapshot and dependencies, with no host credentials or network access. A Windows Job Object owns the CLI process tree. Cancellation and expiry close the job before the workspace is frozen and captured.
+
+Codex Local uses an explicit credential-free provider bound to the configured Ollama loopback origin. ORION rechecks the installed model digest at execution time and checks the app-server provider and model before sending the prompt. It has no hosted inference credentials or provider fallback. Use an Ollama model that implements Responses tool calling. Supported installed model tags can still vary in tool performance.
+
+### Configure Codex Local
+
+1. Install or retain Codex CLI 0.172.0 and verify it with `codex --version`. Use `Developer__Codex__Executable` for an absolute executable override.
+2. Prepare the existing Docker images with `scripts/Prepare-OrionDeveloper.ps1`. Both Codex modes use the same agent and evaluator images. Start Ollama and install your local model.
+3. Enable `Developer__Enabled=true` and `Developer__Codex__LocalEnabled=true` in the ignored `.env`. `Ollama__BaseUrl` must be a loopback HTTP(S) origin. Optionally set `Developer__Codex__LocalContextWindow=65536` to configure the CLI's context budget. Ollama controls the model's actual loaded context.
+4. Open **Developer → Benchmarks**, select **Codex Local**, choose an installed model, and use **Run B01** or **Run suite sequentially**. The **Development tasks** view also supports local disposable tasks.
+
+### Configure Codex Hosted
+
+Hosted mode starts disabled. Enable it in the ignored `.env` only for the account and model you intend to benchmark.
+
+| Setting | Value |
+| --- | --- |
+| `Developer__Codex__HostedEnabled` | `true` to allow explicit hosted requests |
+| `Developer__Codex__HostedModel` | The exact hosted Codex model identifier available to the configured account |
+| `Developer__Codex__Authentication` | `chatgpt` or `api-key` |
+| `Developer__Codex__StateDirectory` | Optional absolute private directory, default `%LOCALAPPDATA%\ORION\Codex` |
+| `Developer__Codex__ChatGptAuthFile` | Optional absolute path to explicitly approve an existing file-backed CLI `auth.json` |
+| `ORION_CODEX_API_KEY` | API key for `api-key` authentication, installed in ORION's process environment or ignored `.env` |
+
+For a dedicated ChatGPT login, run the following from a new PowerShell session first. Use the same state directory as ORION. Device code sign-in must be available for the account or workspace. A normal browser sign-in with `codex login` is also supported. [Codex authentication and credential storage](https://learn.chatgpt.com/docs/auth)
+
+```powershell
+$orionLogin = Join-Path $env:LOCALAPPDATA 'ORION\Codex\login'
+New-Item -ItemType Directory -Path $orionLogin -Force | Out-Null
+$orionLoginStart = [Diagnostics.ProcessStartInfo]::new((Get-Command codex).Source, 'login -c cli_auth_credentials_store=file --device-auth')
+$orionLoginStart.UseShellExecute = $false
+$orionLoginStart.EnvironmentVariables['CODEX_HOME'] = $orionLogin
+$orionLoginProcess = [Diagnostics.Process]::Start($orionLoginStart)
+$orionLoginProcess.WaitForExit()
+```
+
+To reuse an existing file-backed ChatGPT sign-in, explicitly configure only its `auth.json` path, usually `%USERPROFILE%\.codex\auth.json`. ORION takes a temporary host-only snapshot of this one file and retains a refreshed version only if the approved source has not changed during the run. It removes the attempt copy after process termination. A keyring-only personal login requires a separate file-backed login. For API keys, ORION supplies the key over stdin to `codex login --with-api-key` before starting app-server. The resulting credential file is private to the host attempt directory. Candidate files and Docker containers receive neither credential.
+
+Restart ORION with the settings, then open **Developer → Benchmarks → Codex Hosted**. Confirm the displayed model and authentication status, read the hosted usage warning, tick the approval, and select **Run B01**. **Run suite sequentially** applies one explicit approval to the listed six attempts. A suite uses the same serial queue as other development work. The first usage-limit or authentication failure stops the active Codex process, preserves its patch, and cancels the queued tasks in that suite. ORION presents provider errors without inferring a remaining quota.
+
+For a configuration-only check using the process environment, run `scripts/Test-OrionDeveloperSmoke.ps1 -CheckHosted`. It checks CLI readiness and rejects an unconfirmed hosted request against a disposable database. It submits zero inference turns. For the local end-to-end check, run `scripts/Test-OrionDeveloperSmoke.ps1 -CodexLocal -VerifyDashboard`.
+
+### Comparing harnesses
+
+The Codex CLI profile enforces the same per-task wall-clock timeout, CPU, RAM, PID and workspace limits as the native benchmarks. It reserves part of the task deadline for independent evaluation. ORION starts one Codex app-server turn, which can contain multiple inference steps. The CLI does not expose equivalent per-generation output and internal turn caps to ORION. These limits are recorded as unsupported. Native context compaction and candidate repair continue to apply to ORION Native. Codex manages its own context and coding loop and submits its patch to the same independent evaluator.
+
+Use the benchmark filters to view one model, harness, harness version, resource profile, or benchmark version. Comparison groups include the harness, provider, profile, effective inference settings, model context when reported, and image identifiers. Hosted inputs, tool results and code excerpts are sent to the approved hosted provider. Keep the pinned benchmark source approved for that use. Codex's app-server protocol and version are pinned, so a CLI version change requires validation before it appears as available.
 
 ## Framework choice
 
@@ -17,7 +75,7 @@ The runner keeps the system instructions and the original task throughout the se
 
 Compaction removes whole rounds. Each retained tool call keeps its response and call ID when available. A bounded checkpoint uses the current changed files, recent model notes, outstanding work and recent diagnostics. Historical reasoning is dropped from prompts. ORION requests Ollama with truncation and context shifting disabled. A context rejection can trigger up to two retries with more history removed. A response that exceeds the budget for prompt plus reserved output cannot execute tools or declare completion.
 
-The source tools list tracked files, read numbered line ranges, search for literal text, replace an exact span and show Git changes. ORION validates the entire tool batch before dispatch. Targeted replacement requires exactly one match in an existing regular UTF-8 file and writes the new content atomically. Relative paths, file sizes, line counts and tool output are bounded. The shell is available for new files, builds, tests and work outside the source tools. It runs under the same Docker limits.
+The source tools list tracked files, read numbered line ranges, search for literal text, replace an exact span and show Git changes. ORION validates the entire native tool batch or individual Codex request before dispatch. Targeted replacement requires exactly one match in an existing regular UTF-8 file and writes the new content atomically. Relative paths, file sizes, line counts and tool output are bounded. The shell is available for new files, builds, tests and work outside the source tools. It runs under the same Docker limits.
 
 `list_files`, `search` and `git_diff` interpret an empty or omitted `path` as the whole repository. File reads and replacements require a nonempty file path. Qwen 3.5 9B on Ollama 0.40.19 returned an empty scope on four consecutive turns for the tools/3 B02 prompt. Tools/4 normalizes that scope before dispatch. A rejected batch logs the advertised tool name when known, a bounded list of recognized argument names and types, and a specific validation reason. Argument values and call IDs stay out of these diagnostics. Four consecutive rejected batches end with `ToolCallsRejected`.
 

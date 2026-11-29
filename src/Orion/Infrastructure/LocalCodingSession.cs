@@ -7,7 +7,7 @@ namespace Orion.Infrastructure;
 
 internal sealed class LocalCodingSession(DevelopmentSpec spec, Guid id, string instructions, bool readOnly, byte[] archive,
     IDevelopmentSandbox sandbox, IDevelopmentInference inference, TimeProvider clock, long startedAt, int timeoutSeconds,
-    DevelopmentResult initial, Func<DevelopmentResult, string?, string?, Task> publish)
+    DevelopmentResult initial, Func<DevelopmentResult, string?, string?, Task> publish) : ICodingSession
 {
     private const int MaxContinuations = 3;
     private const int MaxVerificationAttempts = 3;
@@ -59,8 +59,9 @@ internal sealed class LocalCodingSession(DevelopmentSpec spec, Guid id, string i
     private TimeSpan PrimaryEnd => CandidateEnd - TimeSpan.FromSeconds(HasVerification ? Math.Clamp(timeoutSeconds / 5, 1, 240) : 0);
     private TimeSpan Remaining(TimeSpan end) => TimeSpan.FromTicks(Math.Max(0, (end - clock.GetElapsedTime(startedAt)).Ticks));
     private string CodingPhase => repairByTurn != 0 ? "Repairing" : reservedPhase ? "Finishing coding" : "Coding";
+    private InferenceOptions NativeOptions => spec.Inference ?? throw new DevelopmentFailure("Native inference settings are missing.");
     private InferenceOptions EffectiveOptions => result.ActualContextLength is > 0 and var loaded
-        ? spec.Inference with { ContextLength = Math.Min(loaded, spec.Inference.ContextLength) } : spec.Inference;
+        ? NativeOptions with { ContextLength = Math.Min(loaded, NativeOptions.ContextLength) } : NativeOptions;
 
     public async Task<CodingTermination> Run(CancellationToken ct)
     {
@@ -292,9 +293,7 @@ internal sealed class LocalCodingSession(DevelopmentSpec spec, Guid id, string i
             ProcessOutput output;
             try
             {
-                output = call.Name == "shell"
-                    ? await sandbox.Shell(id, call.Arguments.GetProperty("command").GetString()!, ct)
-                    : await sandbox.EditTool(id, call.Name, call.Arguments, ct);
+                output = await DevelopmentTools.Execute(sandbox, id, call, ct);
             }
             catch (DevelopmentFailure)
             {

@@ -48,6 +48,7 @@ public class PostgresTests
                 .AddSingleton<WorkerState>().AddSingleton<IExecutionProvider, HermesExecutionProvider>()
                 .AddSingleton<IExecutionProvider>(development).AddSingleton<DevelopmentCatalog>()
                 .AddSingleton<IDevelopmentEnvironment>(development).AddSingleton<ILocalModels>(development)
+                .AddSingleton<ICodexDevelopmentConfiguration, FakeCodexConfiguration>()
                 .AddScoped<DevelopmentService>().AddScoped<DeveloperQueries>().AddScoped<AutomationService>().AddScoped<Queries>()
                 .AddDbContext<OrionDb>(options => options.UseNpgsql(connection));
             await using var provider = services.BuildServiceProvider();
@@ -106,6 +107,32 @@ public class PostgresTests
                     }
                     await Task.Delay(150, ct);
                 }
+
+                Guid[] hosted;
+                using (var scope = provider.CreateScope())
+                {
+                    var service = scope.ServiceProvider.GetRequiredService<DevelopmentService>();
+                    hosted = await service.Enqueue(new(null, null, null, FakeCodexConfiguration.HostedModel, null, "suite",
+                        Harness: DevelopmentHarness.CodexHosted, HostedUsageConfirmed: true), ct);
+                }
+                while (true)
+                {
+                    using var scope = provider.CreateScope();
+                    var db = scope.ServiceProvider.GetRequiredService<OrionDb>();
+                    var rows = await db.Executions.AsNoTracking().Where(r => hosted.Contains(r.Id)).ToArrayAsync(ct);
+                    if (rows.All(r => r.FinishedAt is not null))
+                    {
+                        Assert.Equal(RunStatus.Failed, rows.Single(r => r.Id == hosted[0]).Status);
+                        Assert.All(rows.Where(r => r.Id != hosted[0]), r =>
+                        {
+                            Assert.Equal(RunStatus.Cancelled, r.Status);
+                            Assert.Contains("provider usage or authentication", r.Error);
+                        });
+                        Assert.Equal(6, development.Calls.Count);
+                        break;
+                    }
+                    await Task.Delay(150, ct);
+                }
             }
             finally
             {
@@ -146,7 +173,7 @@ public class PostgresTests
             var updates = new NoUpdates();
             var environment = new FakeDevelopment();
             var service = new DevelopmentService(db, new AutomationService(db, TimeProvider.System, updates),
-                catalog, environment, environment, updates, TimeProvider.System);
+                catalog, environment, environment, updates, TimeProvider.System, new FakeCodexConfiguration());
             var request = new DevelopmentRequest(null, null, null, DevelopmentTests.Model.Name, 3600, "B02");
             await Assert.ThrowsAsync<ValidationFailure>(() => service.Enqueue(request with { Profile = "unknown" }, ct));
             foreach (var profile in new string?[] { null, "standard", "extended" })
@@ -159,7 +186,7 @@ public class PostgresTests
                 var spec = JsonSerializer.Deserialize<DevelopmentSpec>(row.DeveloperSpec!, DevelopmentCatalog.Json)!;
                 Assert.Equal(DevelopmentCatalog.Agent, spec.Agent);
                 Assert.Equal(1800, row.TimeoutSeconds);
-                Assert.Equal(65536, spec.Inference.ContextLength);
+                Assert.Equal(65536, spec.Inference!.ContextLength);
                 Assert.Equal(spec.Profile == "extended" ? 8192 : 4096, spec.Inference.OutputTokens);
                 Assert.Equal(spec.Profile == "extended" ? 100 : 48, spec.Limits.Turns);
                 Assert.False(spec.Inference.Truncate);
@@ -171,7 +198,7 @@ public class PostgresTests
             foreach (var spec in new[]
             {
                 standard with { Agent = "ORION Ollama tools/2", Profile = "standard" },
-                standard with { Inference = standard.Inference with { Seed = 27 }, Profile = "standard" }
+                standard with { Inference = standard.Inference! with { Seed = 27 }, Profile = "standard" }
             })
             {
                 var row = AutomationExecution.Develop("Fixture", "Fixture", JsonSerializer.Serialize(spec, DevelopmentCatalog.Json),
@@ -180,13 +207,64 @@ public class PostgresTests
                 db.Add(row);
             }
             await db.SaveChangesAsync(ct);
+
+            var hosted = request with { Harness = DevelopmentHarness.CodexHosted, Model = FakeCodexConfiguration.HostedModel };
+            await Assert.ThrowsAsync<ValidationFailure>(() => service.Enqueue(hosted, ct));
+            await Assert.ThrowsAsync<ValidationFailure>(() => service.Enqueue(hosted with { HostedUsageConfirmed = true, Model = "other" }, ct));
+            await Assert.ThrowsAsync<ValidationFailure>(() => service.Enqueue(request with
+                { Harness = DevelopmentHarness.CodexLocal, Profile = "extended" }, ct));
+            var localId = Assert.Single(await service.Enqueue(request with { Harness = DevelopmentHarness.CodexLocal }, ct));
+            var hostedId = Assert.Single(await service.Enqueue(hosted with { HostedUsageConfirmed = true }, ct));
+            foreach (var row in await db.Executions.Where(r => r.Id == localId || r.Id == hostedId).ToArrayAsync(ct))
+            {
+                var spec = JsonSerializer.Deserialize<DevelopmentSpec>(row.DeveloperSpec!, DevelopmentCatalog.Json)!;
+                Assert.Equal(standard.Commit, spec.Commit);
+                Assert.Equal(standard.DefinitionDigest, spec.DefinitionDigest);
+                Assert.Equal(standard.Verification, spec.Verification);
+                Assert.Equal(standard.Images, spec.Images);
+                Assert.Equal(1800, row.TimeoutSeconds);
+                Assert.Equal(DevelopmentHarness.CodexProfile, spec.Profile);
+                Assert.Null(spec.Inference);
+                Assert.Equal(0, spec.Limits.Turns);
+                Assert.Equal(0, spec.Limits.OutputTokens);
+                Assert.Equal(CodexCli.Version, spec.Codex!.Version);
+                Assert.Equal(row.Id == hostedId, spec.Codex.HostedUsageConfirmed);
+                if (row.Id == localId)
+                {
+                    Assert.Equal(DevelopmentHarness.CodexLocal, spec.Harness);
+                    Assert.Equal("Ollama", spec.InferenceProvider);
+                    Assert.Equal(DevelopmentTests.Model.Digest, spec.Model.Digest);
+                    Assert.Equal(65536, spec.Codex.ContextWindow);
+                    Assert.Equal("http://127.0.0.1:11434/", spec.Codex.OllamaOrigin);
+                }
+                else
+                {
+                    Assert.Equal(DevelopmentHarness.CodexHosted, spec.Harness);
+                    Assert.Equal("OpenAI", spec.InferenceProvider);
+                    Assert.Null(spec.Model.Digest);
+                    Assert.Equal("chatgpt", spec.Codex.Authentication);
+                }
+                Complete(row);
+            }
+            await db.SaveChangesAsync(ct);
             db.ChangeTracker.Clear();
-            var comparison = JsonSerializer.SerializeToElement(await new DeveloperQueries(db).Compare(ct), DevelopmentCatalog.Json);
-            Assert.Equal(4, comparison.GetArrayLength());
-            Assert.Equal([1, 1, 1, 2], comparison.EnumerateArray().Select(item =>
+            var queries = new DeveloperQueries(db);
+            var comparison = JsonSerializer.SerializeToElement(await queries.Compare(ct), DevelopmentCatalog.Json);
+            Assert.Equal(6, comparison.GetArrayLength());
+            Assert.Equal([1, 1, 1, 1, 1, 2], comparison.EnumerateArray().Select(item =>
                 item.GetProperty("models")[0].GetProperty("attempts").GetInt32()).Order());
             Assert.Equal(100, comparison.EnumerateArray().Single(item =>
                 item.GetProperty("profile").GetString() == "extended").GetProperty("turns").GetInt32());
+            var filters = new DeveloperFilters(FakeCodexConfiguration.HostedModel, DevelopmentHarness.CodexHosted,
+                $"Codex CLI {CodexCli.Version}", DevelopmentHarness.CodexProfile, standard.DefinitionVersion);
+            var filtered = JsonSerializer.SerializeToElement(await queries.Compare(ct, filters), DevelopmentCatalog.Json);
+            Assert.Equal(JsonValueKind.Null, Assert.Single(filtered.EnumerateArray()).GetProperty("turns").ValueKind);
+            var history = JsonSerializer.SerializeToElement(await queries.History(true, 1, ct, filters), DevelopmentCatalog.Json);
+            Assert.Equal(1, history.GetProperty("total").GetInt32());
+            Assert.Equal(hostedId, Assert.Single(history.GetProperty("items").EnumerateArray()).GetProperty("id").GetGuid());
+            var native = JsonSerializer.SerializeToElement(await queries.Compare(ct,
+                new(null, DevelopmentHarness.Native, null, null, null)), DevelopmentCatalog.Json);
+            Assert.Equal(4, native.GetArrayLength());
         }
         finally
         {
@@ -363,10 +441,20 @@ public class PostgresTests
         {
             await admit();
             Calls.Enqueue(run.BenchmarkId!);
-            var result = new DevelopmentResult(DevelopmentOutcome.Passed, Changes: new(["test.cs"], [], "staged patch", false));
+            var hosted = JsonSerializer.Deserialize<DevelopmentSpec>(run.DeveloperSpec!, DevelopmentCatalog.Json)!
+                .Harness == DevelopmentHarness.CodexHosted;
+            var result = new DevelopmentResult(hosted ? DevelopmentOutcome.Failed : DevelopmentOutcome.Passed,
+                Changes: new(["test.cs"], [], "staged patch", false));
             await progress(new("Fake result", Phase: "Verifying", Result: JsonSerializer.Serialize(result, DevelopmentCatalog.Json),
-                Summary: JsonSerializer.Serialize(DevelopmentSummary.From(result), DevelopmentCatalog.Json)));
-            return new("Done", DevelopmentTests.Model.Name);
+                Summary: JsonSerializer.Serialize(DevelopmentSummary.From(result), DevelopmentCatalog.Json), CancelQueuedDevelopmentBatch: hosted));
+            return new("Done", DevelopmentTests.Model.Name, Successful: !hosted, Error: hosted ? "Provider rate limited." : null);
         }
+    }
+
+    private sealed class FakeCodexConfiguration : ICodexDevelopmentConfiguration
+    {
+        public const string HostedModel = "configured-hosted-model";
+        public Task<CodexAvailability> Inspect(CancellationToken ct) => Task.FromResult(
+            new CodexAvailability(CodexCli.Version, null, null, HostedModel, "chatgpt", 65536, "http://127.0.0.1:11434/"));
     }
 }

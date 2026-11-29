@@ -59,6 +59,27 @@ public sealed class OllamaDevelopment(IHttpClientFactory clients) : IDevelopment
         }
     }
 
+    public async Task<bool> SupportsTools(string model, CancellationToken ct)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            using var client = clients.CreateClient("ollama-developer");
+            using var reply = await client.PostAsJsonAsync("api/show", new { model }, deadline.Token);
+            if (!reply.IsSuccessStatusCode)
+                return false;
+            var details = await reply.Content.ReadFromJsonAsync<JsonElement>(cancellationToken: deadline.Token);
+            return details.ValueKind == JsonValueKind.Object && details.TryGetProperty("capabilities", out var caps) &&
+                caps.ValueKind == JsonValueKind.Array && caps.EnumerateArray().Any(cap =>
+                    cap.ValueKind == JsonValueKind.String && cap.GetString() == "tools");
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or JsonException or OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
     public async Task<int?> LoadedContext(string model, CancellationToken ct)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -82,7 +103,7 @@ public sealed class OllamaDevelopment(IHttpClientFactory clients) : IDevelopment
         try
         {
             using var client = clients.CreateClient("ollama-developer");
-            var options = spec.Inference;
+            var options = spec.Inference ?? throw new DevelopmentFailure("Native inference settings are missing.");
             using var request = new HttpRequestMessage(HttpMethod.Post, "api/chat");
             request.Content = JsonContent.Create(new
             {

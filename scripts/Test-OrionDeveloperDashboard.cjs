@@ -21,7 +21,12 @@ async function main() {
     const independent = page.locator('details').filter({ has: page.locator('summary').getByText('Build, test and acceptance results', { exact: true }) })
     await independent.getByText('backend-build · Passed', { exact: true }).waitFor()
     await independent.getByText('frontend-build · Passed', { exact: true }).waitFor()
-    await page.getByText('Candidate verification and repair', { exact: true }).waitFor()
+    if (process.env.ORION_DEVELOPER_SMOKE_HARNESS === 'codex-local') {
+      await page.getByText('Codex Local · Codex CLI 0.172.0', { exact: true }).first().waitFor()
+      await page.getByText('Workspace tools', { exact: true }).waitFor()
+    } else {
+      await page.getByText('Candidate verification and repair', { exact: true }).waitFor()
+    }
     await page.getByText('Record manual review', { exact: true }).click()
     await page.getByLabel('Review notes').fill('The independently verified patch adds the requested README marker.')
     await page.getByRole('button', { name: 'Save review' }).click()
@@ -30,6 +35,12 @@ async function main() {
     await page.getByText('The independently verified patch adds the requested README marker.', { exact: false }).waitFor()
     await page.getByRole('link', { name: 'Benchmarks', exact: true }).click()
     await page.getByRole('button', { name: 'Run B01' }).waitFor()
+    await page.getByLabel('Coding harness').selectOption('codex-hosted')
+    await page.getByText('Hosted usage.', { exact: true }).waitFor()
+    assert.equal(await page.getByRole('button', { name: 'Run B01' }).isDisabled(), true)
+    await page.getByLabel('Coding harness').selectOption('codex-local')
+    assert.equal(await page.getByLabel('Resource profile').inputValue(), 'codex-runtime')
+    await page.getByLabel('Coding harness').selectOption('orion-native')
     await page.getByLabel('Resource profile').selectOption('extended')
     await page.getByRole('option', { name: /Extended.*100 turns.*8,192 output tokens/ }).waitFor({ state: 'attached' })
     assert.equal(await page.getByRole('button', { name: /^Run B0[1-6]$/ }).count(), 6)

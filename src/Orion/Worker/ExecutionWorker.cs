@@ -164,7 +164,7 @@ public sealed class ExecutionWorker(IServiceScopeFactory scopes, IEnumerable<IEx
                     service.Log(r.Id, message);
                 if (r.Kind == TaskKind.LocalDevelopment)
                     r.RecordDevelopment(progress.Phase, progress.Result, progress.Summary);
-            }, CancellationToken.None), deadline.Token);
+            }, CancellationToken.None, progress.CancelQueuedDevelopmentBatch), deadline.Token);
             if (run.Kind == TaskKind.LocalDevelopment)
                 deadline.Token.ThrowIfCancellationRequested();
             await Change(run.Id, (r, service) =>
@@ -262,7 +262,8 @@ public sealed class ExecutionWorker(IServiceScopeFactory scopes, IEnumerable<IEx
         }
     }
 
-    private async Task Change(Guid id, Action<AutomationExecution, AutomationService> change, CancellationToken ct)
+    private async Task Change(Guid id, Action<AutomationExecution, AutomationService> change, CancellationToken ct,
+        bool cancelQueuedDevelopmentBatch = false)
     {
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<OrionDb>();
@@ -271,6 +272,16 @@ public sealed class ExecutionWorker(IServiceScopeFactory scopes, IEnumerable<IEx
         await service.Lock(ct);
         var run = await db.Executions.SingleAsync(r => r.Id == id, ct);
         change(run, service);
+        if (cancelQueuedDevelopmentBatch && run.Kind == TaskKind.LocalDevelopment && run.DeveloperBatchId is { } batch)
+        {
+            var queued = await db.Executions.Where(r => r.DeveloperBatchId == batch && r.Status == RunStatus.Queued).ToArrayAsync(ct);
+            foreach (var pending in queued)
+            {
+                const string reason = "Hosted suite stopped after an inference provider usage or authentication error.";
+                pending.Finish(RunStatus.Cancelled, clock.GetUtcNow(), reason);
+                service.Log(pending.Id, reason, "warn");
+            }
+        }
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
         await updates.Changed();

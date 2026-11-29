@@ -2,24 +2,30 @@ import { useState, type FormEvent } from 'react'
 import { Badge, Empty, ErrorBox, Pagination, Panel } from './App'
 import { api, date, duration, useData, type Page, type Status } from './api'
 
-type Model = { name: string; quantization: string | null; digest: string }
+type Model = { name: string; quantization: string | null; digest: string | null }
+const harnessNames = { 'orion-native': 'ORION Native', 'codex-local': 'Codex Local', 'codex-hosted': 'Codex Hosted' }
+type Harness = keyof typeof harnessNames
+type Filters = { model?: string; harness?: string; agent?: string; profile?: string; definitionVersion?: string }
 type Task = { id: string; name: string; description: string; difficulty: string; timeoutSeconds: number; acceptance: string[]; expected: string }
 type Profile = { id: string; name: string; contextLength: number; limits: { turns: number; outputTokens: number } }
 type Catalog = {
   enabled: boolean; benchmarkAvailable: boolean; models: Model[]; repositories: { id: string; name: string }[];
-  tasks: Task[]; commit: string; version: string; profiles: Profile[];
+  tasks: Task[]; commit: string; version: string; profiles: Profile[]; codexLocalModels?: Model[];
+  codex?: { version: string | null; localBlocker: string | null; hostedBlocker: string | null;
+    hostedModel: string | null; hostedAuthentication: string | null; localContextWindow: number | null };
 }
 type Outcome = 'Passed' | 'PartiallyPassed' | 'Failed' | 'TimedOut' | 'Cancelled' | 'InfrastructureError' | 'ManualReviewRequired'
 type Spec = {
   repository: string; commit: string; model: Model; agent: string; inferenceProvider: string; images: { agent: string; evaluator: string };
   benchmark: Task | null; definitionVersion: string | null; definitionDigest: string | null; batchId: string | null; readOnly?: boolean;
-  profile?: string | null;
-  inference: { contextLength: number; outputTokens: number; temperature: number; seed: number; think: boolean };
+  profile?: string | null; harness?: Harness | null;
+  inference: { contextLength: number; outputTokens: number; temperature: number; seed: number; think: boolean } | null;
+  codex?: { version: string; protocol: string; authentication: string; hostedUsageConfirmed: boolean; contextWindow: number | null } | null;
   limits: { cpus: number; memoryMiB: number; workspaceMiB: number; pids: number; turns: number }; verification: string[];
 }
 type Summary = {
   files: number | null; totalTokens: number | null; checksPassed: number; checksTotal: number;
-  peakVramMiB: number | null; peakSandboxMemoryBytes: number | null; agent?: string | null;
+  peakVramMiB: number | null; peakSandboxMemoryBytes: number | null; agent?: string | null; verificationSkippedReason?: string | null;
 }
 type Run = {
   id: string; name: string; status: Status; phase: string | null; queuedAt: string; startedAt: string | null; finishedAt: string | null;
@@ -41,14 +47,17 @@ type Result = {
     rejectedToolBatches?: number;
   } | null;
   codingVerification?: { attempt: number; status: string; checks: Check[] }[] | null;
+  codex?: { toolCalls: number; toolFailures: number; cachedInputTokens: number | null;
+    reasoningOutputTokens: number | null; reportedContextWindow: number | null; reportedModel: string | null;
+    reasoningEffort: string | null; serviceTier: string | null } | null;
   processorArchitecture: string | null; logicalProcessors: number | null; hostMemoryBytes: number | null;
   review: { outcome: Outcome; notes: string; timestamp: string } | null;
 }
 type RunDetail = { run: Run; instructions: string; result: Result | null; logs: { timestamp: string; message: string; level: string }[] }
 type Comparison = {
   key: string; id: string; name: string; commit: string; definitionVersion: string; definitionDigest: string; agent: string;
-  profile?: string | null; outputTokens: number; turns: number;
-  contextLength: number; actualContextLength: number | null; gpu: string | null; ollamaVersion: string | null; timeoutSeconds: number;
+  profile?: string | null; harness: Harness; inferenceProvider: string; outputTokens: number | null; turns: number | null;
+  contextLength: number | null; actualContextLength: number | null; gpu: string | null; ollamaVersion: string | null; timeoutSeconds: number;
   models: { model: Model; attempts: number; passed: number; partial: number; failed: number; review: number; other: number;
     completionRate: number; averageDurationMs: number | null; averageTokens: number | null; averageFiles: number | null;
     peakVramMiB: number | null; peakSandboxMemoryBytes: number | null; checksPassed: number; checksTotal: number }[];
@@ -58,12 +67,17 @@ const number = (value?: number | null) => value?.toLocaleString('en-AU', { maxim
 const memory = (value: number | null | undefined, divisor: number) => value == null ? 'Unavailable' : `${(value / divisor).toFixed(2)} GiB`
 const spaced = (value: string) => value.replace(/([a-z])([A-Z])/g, '$1 $2')
 const isActive = (run: Run) => run.status === 'Queued' || run.status === 'Running'
-const profileName = (profile?: string | null) => profile ? profile[0].toUpperCase() + profile.slice(1) : 'Legacy profile'
+const profileName = (profile?: string | null) => profile === 'codex-runtime' ? 'Codex CLI' :
+  profile ? profile[0].toUpperCase() + profile.slice(1) : 'Legacy profile'
+const harnessName = (harness?: Harness | null) => harnessNames[harness ?? 'orion-native']
+const authName = (auth?: string | null) => auth === 'chatgpt' ? 'ChatGPT sign-in' : auth === 'api-key' ? 'API key' : 'No provider credentials'
 
 export function DeveloperPage({ version, view, selected, notify }: { version: number; view?: string; selected?: string; notify: (msg: string) => void }) {
   const isBenchmark = view === 'benchmarks'
   const path = isBenchmark ? 'developer/benchmarks' : 'developer/tasks'
   const catalog = useData<Catalog>('/developer/catalog', 0, 30_000)
+  const [filters, setFilters] = useState<Filters>({})
+  const query = isBenchmark ? new URLSearchParams(Object.entries(filters).filter(([, value]) => value)).toString() : ''
   return <div className="page-content">
     <nav className="developer-tabs" aria-label="Developer views">
       <a className={`button ${isBenchmark ? 'secondary' : 'primary'}`} href="#developer/tasks" aria-current={!isBenchmark ? 'page' : undefined}>Development tasks</a>
@@ -72,8 +86,9 @@ export function DeveloperPage({ version, view, selected, notify }: { version: nu
     <ErrorBox error={catalog?.error}/>
     {selected ? <Inspection key={selected} id={selected} version={version} path={path} notify={notify}/> :
       catalog?.data && <QueueForm key={path} catalog={catalog.data} benchmark={isBenchmark} path={path} notify={notify}/>}
-    <History key={path} version={version} benchmark={isBenchmark} path={path}/>
-    {isBenchmark && !selected && <Compare version={version}/>}
+    {isBenchmark && !selected && <BenchmarkFilters apply={setFilters}/>}
+    <History key={`${path}/${query}`} version={version} benchmark={isBenchmark} path={path} query={query}/>
+    {isBenchmark && !selected && <Compare version={version} query={query}/>}
   </div>
 }
 
@@ -83,23 +98,36 @@ function QueueForm({ catalog, benchmark, path, notify }: {
   const [selectedModel, setSelectedModel] = useState('')
   const [selectedRepo, setSelectedRepo] = useState('')
   const [selectedProfile, setSelectedProfile] = useState('standard')
+  const [harness, setHarness] = useState<Harness>('orion-native')
+  const [hostedUsageConfirmed, setHostedUsageConfirmed] = useState(false)
   const [commit, setCommit] = useState('')
   const [instructions, setInstructions] = useState('')
   const [readOnly, setReadOnly] = useState(false)
   const [timeout, setTimeoutSeconds] = useState(900)
   const [working, setWorking] = useState(false)
   const [error, setError] = useState('')
-  const model = catalog.models.some(m => m.name === selectedModel) ? selectedModel : catalog.models[0]?.name ?? ''
+  const native = harness === 'orion-native'
+  const hosted = harness === 'codex-hosted'
+  const localModels = native ? catalog.models : catalog.codexLocalModels ?? []
+  const model = hosted ? catalog.codex?.hostedModel ?? '' :
+    localModels.some(m => m.name === selectedModel) ? selectedModel : localModels[0]?.name ?? ''
   const repository = catalog.repositories.some(r => r.id === selectedRepo) ? selectedRepo : catalog.repositories[0]?.id ?? ''
   const profile = catalog.profiles.find(p => p.id === selectedProfile) ?? catalog.profiles[0]
-  const disabled = working || !catalog.enabled || !model || (benchmark ? !catalog.benchmarkAvailable || !profile : !repository)
+  const profileId = native ? profile?.id : 'codex-runtime'
+  const blocker = native ? null : !catalog.codex ? 'Codex CLI is unavailable.' :
+    hosted ? catalog.codex.hostedBlocker : catalog.codex.localBlocker
+  const disabled = working || !catalog.enabled || !model || !!blocker || (hosted && !hostedUsageConfirmed) ||
+    (benchmark ? !catalog.benchmarkAvailable || !profileId : !repository)
 
   async function start(id?: string) {
+    if (disabled) return
     setWorking(true)
     setError('')
+    const selection = { harness, model, hostedUsageConfirmed: hosted && hostedUsageConfirmed }
+    setHostedUsageConfirmed(false)
     try {
       const { ids } = await api<{ ids: string[] }>('/developer/runs', 'POST',
-        id ? { benchmark: id, model, profile: profile?.id } : { repository, commit, instructions, model, timeoutSeconds: timeout, readOnly })
+        id ? { ...selection, benchmark: id, profile: profileId } : { ...selection, repository, commit, instructions, timeoutSeconds: timeout, readOnly })
       notify(ids.length === 1 ? 'Execution queued.' : `${ids.length} benchmark attempts queued.`)
       window.location.hash = `${path}/${ids[0]}`
     } catch (err) { setError((err as Error).message) }
@@ -111,22 +139,42 @@ function QueueForm({ catalog, benchmark, path, notify }: {
     void start()
   }
 
-  const models = <label className="field">Local model<select value={model} onChange={event => setSelectedModel(event.target.value)}>
-    {!catalog.models.length && <option value="">No installed model available</option>}
-    {catalog.models.map(m => <option key={m.name} value={m.name}>{m.name}{m.quantization ? ` · ${m.quantization}` : ''}</option>)}
+  const harnessPicker = <label className="field">Coding harness<select value={harness} onChange={event => {
+    setHarness(event.target.value as Harness)
+    setHostedUsageConfirmed(false)
+    setError('')
+  }}>
+    {Object.entries(harnessNames).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
   </select></label>
+
+  const models = hosted ? <label className="field">Hosted model<input readOnly value={model} placeholder="Configure a hosted model"/></label> :
+    <label className="field">Local model<select value={model} onChange={event => setSelectedModel(event.target.value)}>
+    {!localModels.length && <option value="">No compatible installed model</option>}
+    {localModels.map(m => <option key={m.name} value={m.name}>{m.name}{m.quantization ? ` · ${m.quantization}` : ''}</option>)}
+  </select></label>
+  const status = !native && <>
+    {blocker ? <ErrorBox error={blocker}/> : <p>{`Codex CLI ${catalog.codex?.version ?? ''} · ${hosted ? authName(catalog.codex?.hostedAuthentication) : 'Loopback Ollama · No provider credentials'}`}</p>}
+    {hosted && <div className="developer-hosted">
+      <p><strong>Hosted usage.</strong> Running {model || 'the configured OpenAI model'} uses your Codex allowance or OpenAI API credits. A suite queues {catalog.tasks.length} sequential executions.</p>
+      <label><input type="checkbox" checked={hostedUsageConfirmed} disabled={!!blocker}
+        onChange={event => setHostedUsageConfirmed(event.target.checked)}/> I approve hosted usage for the execution or suite I start.</label>
+    </div>}
+  </>
 
   return <Panel title={benchmark ? 'Benchmark suite' : 'Create a development task'} subtitle={benchmark ?
     `Definition ${catalog.version} · ${catalog.commit.slice(0, 12)}` : undefined}>
     {!catalog.enabled && <Empty>Enable the isolated developer runner in the local configuration to start executions.</Empty>}
     {benchmark ? <div className="automation-form">
-      <div className="developer-actions">{models}
-        <label className="field">Resource profile<select value={profile?.id ?? ''} onChange={event => setSelectedProfile(event.target.value)}>
-          {catalog.profiles.map(p => <option key={p.id} value={p.id}>{p.name} · {p.limits.turns} turns · {number(p.limits.outputTokens)} output tokens per turn</option>)}
+      <div className="developer-actions">{harnessPicker}{models}
+        <label className="field">Resource profile<select value={profileId ?? ''} onChange={event => setSelectedProfile(event.target.value)}>
+          {native ? catalog.profiles.map(p => <option key={p.id} value={p.id}>{p.name} · {p.limits.turns} turns · {number(p.limits.outputTokens)} output tokens per turn</option>) :
+            <option value="codex-runtime">Codex CLI</option>}
         </select></label>
         <button className="button primary" disabled={disabled} onClick={() => void start('suite')}>Run suite sequentially</button>
       </div>
-      {profile && <p>{number(profile.contextLength)} requested context tokens.</p>}
+      {status}
+      {native ? profile && <p>{number(profile.contextLength)} requested context tokens.</p> :
+        <p>Docker resources and benchmark time limits apply. Codex internal turn and output-token limits are unsupported.</p>}
       {!catalog.benchmarkAvailable && <ErrorBox error="Approve the ORION repository to run the benchmark suite."/>}
       <ErrorBox error={error}/>
       <div className="developer-benchmarks">{catalog.tasks.map(task => <article key={task.id}>
@@ -137,6 +185,7 @@ function QueueForm({ catalog, benchmark, path, notify }: {
       </article>)}</div>
     </div> : <form className="automation-form" onSubmit={submit}>
       <div className="form-grid">
+        {harnessPicker}
         <label className="field">Approved repository<select value={repository} onChange={event => setSelectedRepo(event.target.value)}>
           {!catalog.repositories.length && <option value="">No repository approved</option>}
           {catalog.repositories.map(repo => <option key={repo.id} value={repo.id}>{repo.name}</option>)}
@@ -147,6 +196,7 @@ function QueueForm({ catalog, benchmark, path, notify }: {
         <label className="field">Timeout in seconds<input type="number" value={timeout} min={30} max={3600}
           onChange={event => setTimeoutSeconds(Number(event.target.value))} required/></label>
       </div>
+      {status}
       <label className="field">Development instructions<textarea required maxLength={20000} rows={6} value={instructions}
         onChange={event => setInstructions(event.target.value)}/></label>
       <label><input type="checkbox" checked={readOnly} onChange={event => setReadOnly(event.target.checked)}/> Read-only investigation</label>
@@ -156,19 +206,42 @@ function QueueForm({ catalog, benchmark, path, notify }: {
   </Panel>
 }
 
-function History({ version, benchmark, path }: { version: number; benchmark: boolean; path: string }) {
+function BenchmarkFilters({ apply }: { apply: (filters: Filters) => void }) {
+  return <Panel title="Benchmark filters">
+    <form className="automation-form" onSubmit={event => {
+      event.preventDefault()
+      const data = new FormData(event.currentTarget)
+      apply(Object.fromEntries([...data].map(([key, value]) => [key, String(value).trim()])))
+    }} onReset={() => apply({})}>
+      <div className="form-grid">
+        <label className="field">Harness<select name="harness"><option value="">All harnesses</option>
+          {Object.entries(harnessNames).map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></label>
+        <label className="field">Model identifier<input name="model" maxLength={128}/></label>
+        <label className="field">Harness version<input name="agent" maxLength={128} placeholder="Codex CLI 0.172.0"/></label>
+        <label className="field">Benchmark version<input name="definitionVersion" maxLength={32}/></label>
+        <label className="field">Profile<select name="profile"><option value="">All profiles</option>
+          {['standard', 'extended', 'codex-runtime', 'legacy'].map(id =>
+            <option key={id} value={id}>{id === 'legacy' ? 'Legacy profile' : profileName(id)}</option>)}</select></label>
+      </div>
+      <div className="developer-actions"><button className="button secondary">Apply filters</button><button type="reset" className="button secondary">Clear</button></div>
+    </form>
+  </Panel>
+}
+
+function History({ version, benchmark, path, query }: { version: number; benchmark: boolean; path: string; query: string }) {
   const [page, setPage] = useState(1)
-  const data = useData<Page<Run>>(`/developer/runs?benchmark=${benchmark}&page=${page}`, version)
+  const data = useData<Page<Run>>(`/developer/runs?benchmark=${benchmark}&page=${page}&${query}`, version)
   return <Panel title={benchmark ? 'Benchmark history' : 'Development history'}>
     <ErrorBox error={data?.error}/>
     {data?.data?.items.length ? <div className="table-scroll"><table>
       <thead><tr><th>Task</th><th>Model</th><th>Status</th><th>Queued</th><th>Duration</th><th>Tokens</th><th>Files</th><th>Checks</th></tr></thead>
       <tbody>{data.data.items.map(run => <tr key={run.id}>
         <td><a className="table-title" href={`#${path}/${run.id}`}>{run.name}</a></td>
-        <td>{run.spec.model.name}{benchmark && <><br/><small>{profileName(run.spec.profile)} · {run.summary?.agent ?? run.spec.agent}</small></>}</td>
+        <td>{run.spec.model.name}<br/><small>{harnessName(run.spec.harness)} · {benchmark && `${profileName(run.spec.profile)} · `}{run.summary?.agent ?? run.spec.agent}</small></td>
         <td><Badge value={spaced(run.outcome ?? run.status)}/></td><td>{date(run.queuedAt)}</td>
         <td>{duration(run.executionDurationMs)}</td><td>{number(run.summary?.totalTokens)}</td><td>{number(run.summary?.files)}</td>
-        <td>{run.summary?.checksTotal ? `${run.summary.checksPassed}/${run.summary.checksTotal}` : 'Unavailable'}</td>
+        <td>{run.summary?.verificationSkippedReason ? <small>Skipped. {run.summary.verificationSkippedReason}</small> :
+          run.summary?.checksTotal ? `${run.summary.checksPassed}/${run.summary.checksTotal}` : 'Unavailable'}</td>
       </tr>)}</tbody></table></div> : <Empty>{data?.data ? 'No attempts yet.' : data?.error ? 'History unavailable.' : 'Loading history…'}</Empty>}
     {data?.data && <Pagination page={page} size={data.data.size} total={data.data.total} setPage={setPage}/>}
   </Panel>
@@ -183,6 +256,7 @@ function Inspection({ id, version, path, notify }: { id: string; version: number
   </Panel>
   const { run, instructions, result, logs } = state.data
   const coding = result?.coding
+  const codex = run.spec.codex
 
   async function cancel(batch?: string) {
     setError('')
@@ -217,11 +291,26 @@ function Inspection({ id, version, path, notify }: { id: string; version: number
       {run.outcome === 'ManualReviewRequired' && <ReviewForm id={id} notify={notify}/>}
       <dl className="developer-metadata">
         <div><dt>Repository and commit</dt><dd>{run.spec.repository} · <code>{run.spec.commit}</code></dd></div>
-        <div><dt>Model</dt><dd>{run.spec.model.name} · {run.spec.model.quantization ?? 'Quantisation unavailable'}</dd></div>
-        <div><dt>Inference and agent</dt><dd>{run.spec.inferenceProvider} {result?.ollamaVersion ?? ''} · {result?.agent ?? run.spec.agent}</dd></div>
-        {run.spec.benchmark && <div><dt>Resource profile</dt><dd>{profileName(run.spec.profile)} · {run.spec.limits.turns} turns · {number(run.spec.inference.outputTokens)} output tokens per turn</dd></div>}
+        <div><dt>Model</dt><dd>{result?.codex?.reportedModel ?? run.spec.model.name}
+          {run.spec.model.quantization && ` · ${run.spec.model.quantization}`}</dd></div>
+        <div><dt>Coding harness</dt><dd>{harnessName(run.spec.harness)} · {result?.agent ?? run.spec.agent}</dd></div>
+        <div><dt>Inference provider</dt><dd>{run.spec.inferenceProvider} {result?.ollamaVersion ?? ''}
+          {codex && ` · ${authName(codex.authentication)}`}</dd></div>
+        {run.spec.benchmark && <div><dt>Resource profile</dt><dd>{profileName(run.spec.profile)}{run.spec.inference
+          ? ` · ${run.spec.limits.turns} turns · ${number(run.spec.inference.outputTokens)} output tokens per turn`
+          : ' · Internal turn and output limits unsupported'}</dd></div>}
+        <div><dt>Sandbox limits</dt><dd>{run.spec.limits.cpus} CPUs · {run.spec.limits.memoryMiB} MiB RAM · {run.spec.limits.workspaceMiB} MiB workspace · {run.spec.limits.pids} PIDs</dd></div>
         {result?.codingTermination && <div><dt>Coding termination</dt><dd>{spaced(result.codingTermination)}</dd></div>}
-        <div><dt>Context</dt><dd>{number(run.spec.inference.contextLength)} requested · {number(result?.actualContextLength)} loaded</dd></div>
+        <div><dt>Context</dt><dd>{run.spec.inference ? `${number(run.spec.inference.contextLength)} requested` :
+          codex?.contextWindow ? `${number(codex.contextWindow)} configured` : 'Codex model default'}
+          {result?.codex?.reportedContextWindow != null && ` · ${number(result.codex.reportedContextWindow)} reported by Codex`}
+          {result?.actualContextLength != null && ` · ${number(result.actualContextLength)} loaded in Ollama`}</dd></div>
+        {result?.codex && <>
+          <div><dt>Workspace tools</dt><dd>{result.codex.toolCalls} calls · {result.codex.toolFailures} failures</dd></div>
+          <div><dt>Cached input and reasoning tokens</dt><dd>{number(result.codex.cachedInputTokens)} / {number(result.codex.reasoningOutputTokens)}</dd></div>
+          {(result.codex.reasoningEffort || result.codex.serviceTier) && <div><dt>Codex inference settings</dt>
+            <dd>{[result.codex.reasoningEffort, result.codex.serviceTier].filter(Boolean).join(' · ')}</dd></div>}
+        </>}
         {coding && <>
           <div><dt>Coding turn</dt><dd>{coding.turn} / {run.spec.limits.turns} · {coding.remainingTurns} remaining · {coding.reservedTurns} reserved for verification and repair</dd></div>
           <div><dt>Prompt context utilisation</dt><dd>{coding.contextUtilization == null ? 'Unavailable' : `${number(coding.contextUtilization * 100)}%`}
@@ -296,20 +385,24 @@ function ReviewForm({ id, notify }: { id: string; notify: (msg: string) => void 
   </details>
 }
 
-function Compare({ version }: { version: number }) {
-  const state = useData<Comparison[]>('/developer/compare', version)
-  return <Panel title="Model comparisons" subtitle="Each group shares a benchmark definition, commit, budget, runtime, and hardware profile.">
+function Compare({ version, query }: { version: number; query: string }) {
+  const state = useData<Comparison[]>(`/developer/compare?${query}`, version)
+  return <Panel title="Model comparisons" subtitle="Each group shares a harness version, benchmark definition, commit, resource profile, and runtime.">
     <ErrorBox error={state?.error}/>
     {state?.data?.length ? <div className="automation-form developer-detail">
       {state.data.map(group => <details key={group.key} open>
         <summary>{group.id} · {group.name} · definition {group.definitionVersion} · {group.commit.slice(0, 12)} · {group.key.slice(0, 8)}</summary>
-        <p>{profileName(group.profile)} · {group.agent} · {group.turns} turns · {number(group.outputTokens)} output tokens per turn · {number(group.contextLength)} requested context · {number(group.actualContextLength)} loaded · {duration(group.timeoutSeconds * 1000)} limit
+        <p>{harnessName(group.harness)} · {group.agent} · {group.inferenceProvider} · {profileName(group.profile)}
+          {group.turns == null ? ' · Internal turn and output limits unsupported' :
+            ` · ${group.turns} turns · ${number(group.outputTokens)} output tokens per turn`}
+          {group.contextLength != null && ` · ${number(group.contextLength)} configured context`}
+          {group.actualContextLength != null && ` · ${number(group.actualContextLength)} loaded`} · {duration(group.timeoutSeconds * 1000)} limit
           {group.gpu ? ` · ${group.gpu}` : ''}{group.ollamaVersion ? ` · Ollama ${group.ollamaVersion}` : ''}</p>
         <div className="table-scroll"><table>
           <thead><tr><th>Model</th><th>Attempts</th><th>Pass / partial / fail</th><th>Review / other</th><th>Completion</th>
             <th>Avg duration</th><th>Avg tokens</th><th>Avg files</th><th>Checks</th><th>Peak VRAM</th><th>Peak sandbox RAM</th></tr></thead>
           <tbody>{group.models.map(item => <tr key={`${item.model.name}/${item.model.digest}`}>
-            <td>{item.model.name}<br/><small>{item.model.quantization ?? 'Quantisation unavailable'} · {item.model.digest.slice(0, 12)}</small></td>
+            <td>{item.model.name}{item.model.digest && <><br/><small>{item.model.quantization ?? 'Quantisation unavailable'} · {item.model.digest.slice(0, 12)}</small></>}</td>
             <td>{item.attempts}</td><td>{item.passed} / {item.partial} / {item.failed}</td><td>{item.review} / {item.other}</td>
             <td>{Math.round(item.completionRate * 100)}%</td><td>{duration(item.averageDurationMs == null ? null : Math.round(item.averageDurationMs))}</td>
             <td>{number(item.averageTokens)}</td><td>{number(item.averageFiles)}</td><td>{item.checksPassed}/{item.checksTotal}</td>

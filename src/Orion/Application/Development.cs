@@ -25,17 +25,36 @@ public sealed record BenchmarkSuite(string Version, string Repository, string Co
 }
 public sealed record BenchmarkProfile(string Id, string Name, int ContextLength, DevelopmentLimits Limits);
 public sealed record ApprovedRepository(string Id, string Name, string Path, string[]? Verification = null);
-public sealed record LocalModel(string Name, string Digest, string? Quantization);
+public sealed record LocalModel(string Name, string? Digest, string? Quantization);
 public sealed record SandboxImages(string Agent, string Evaluator);
 public sealed record InferenceOptions(int ContextLength, int OutputTokens, double Temperature, int Seed, bool Think,
     int TopK = 20, double TopP = 0.95, double PresencePenalty = 0, bool? Truncate = null, bool? Shift = null);
 public sealed record DevelopmentSpec(string Repository, string Commit, LocalModel Model, SandboxImages Images,
-    string Agent, InferenceOptions Inference, DevelopmentLimits Limits, BenchmarkTask? Benchmark,
+    string Agent, InferenceOptions? Inference, DevelopmentLimits Limits, BenchmarkTask? Benchmark,
     string? DefinitionVersion, string? DefinitionDigest, string[] Verification, Guid? BatchId, string InferenceProvider = "Ollama",
-    bool ReadOnly = false, string? Profile = null);
+    bool ReadOnly = false, string? Profile = null, string? Harness = null, CodexRunSettings? Codex = null);
 public sealed record DevelopmentRequest(string? Repository, string? Commit, string? Instructions, string? Model,
-    int? TimeoutSeconds, string? Benchmark, bool ReadOnly = false, string? Profile = null);
+    int? TimeoutSeconds, string? Benchmark, bool ReadOnly = false, string? Profile = null,
+    string? Harness = null, bool HostedUsageConfirmed = false);
 public sealed record ReviewRequest(DevelopmentOutcome Outcome, string? Notes);
+
+public static class DevelopmentHarness
+{
+    public const string Native = "orion-native";
+    public const string CodexLocal = "codex-local";
+    public const string CodexHosted = "codex-hosted";
+    public const string CodexProfile = "codex-runtime";
+}
+
+public sealed record CodexRunSettings(string Version, string Protocol, string Authentication, bool HostedUsageConfirmed,
+    int? ContextWindow, string? OllamaOrigin = null);
+public sealed record CodexAvailability(string? Version, string? LocalBlocker, string? HostedBlocker,
+    string? HostedModel, string? HostedAuthentication, int? LocalContextWindow, string? OllamaOrigin = null);
+
+public interface ICodexDevelopmentConfiguration
+{
+    Task<CodexAvailability> Inspect(CancellationToken ct);
+}
 
 public interface IDevelopmentEnvironment
 {
@@ -46,6 +65,7 @@ public interface IDevelopmentEnvironment
 public interface ILocalModels
 {
     Task<IReadOnlyList<LocalModel>> List(CancellationToken ct);
+    Task<bool> SupportsTools(string model, CancellationToken ct) => Task.FromResult(true);
 }
 
 public sealed class DevelopmentCatalog(IConfiguration config)
@@ -69,7 +89,8 @@ public sealed class DevelopmentCatalog(IConfiguration config)
 }
 
 public sealed class DevelopmentService(OrionDb db, AutomationService queue, DevelopmentCatalog catalog,
-    IDevelopmentEnvironment environment, ILocalModels models, IUpdates updates, TimeProvider clock)
+    IDevelopmentEnvironment environment, ILocalModels models, IUpdates updates, TimeProvider clock,
+    ICodexDevelopmentConfiguration? codex = null)
 {
     public async Task<Guid[]> Enqueue(DevelopmentRequest request, CancellationToken ct)
     {
@@ -83,13 +104,37 @@ public sealed class DevelopmentService(OrionDb db, AutomationService queue, Deve
             var id => new BenchmarkTask?[] { suite.Tasks.SingleOrDefault(t => t.Id == id) ?? throw new ValidationFailure("Unknown benchmark.") }
         };
         var benchmark = request.Benchmark is not null;
+        var harness = request.Harness ?? DevelopmentHarness.Native;
+        if (harness is not (DevelopmentHarness.Native or DevelopmentHarness.CodexLocal or DevelopmentHarness.CodexHosted))
+            throw new ValidationFailure("Choose a supported coding harness.");
+        var native = harness == DevelopmentHarness.Native;
+        var hosted = harness == DevelopmentHarness.CodexHosted;
+        if (hosted && !request.HostedUsageConfirmed)
+            throw new ValidationFailure("Confirm hosted usage for this execution or suite.");
         if (!benchmark && request.Profile is not null)
             throw new ValidationFailure("Resource profiles apply to benchmark runs.");
-        var profile = benchmark ? suite.Profiles.SingleOrDefault(p => p.Id == (request.Profile ?? "standard"))
+        if (benchmark && !native && request.Profile is not (null or DevelopmentHarness.CodexProfile))
+            throw new ValidationFailure("Choose the Codex CLI resource profile.");
+        var profile = benchmark && native ? suite.Profiles.SingleOrDefault(p => p.Id == (request.Profile ?? "standard"))
             ?? throw new ValidationFailure("Unknown benchmark resource profile.") : null;
         var repo = catalog.Repository(benchmark ? suite.Repository : request.Repository);
-        var model = (await models.List(ct)).SingleOrDefault(m => m.Name == request.Model)
-            ?? throw new ValidationFailure("Select an installed local model.");
+        CodexRunSettings? codexSettings = null;
+        if (!native)
+        {
+            var status = await (codex ?? throw new ValidationFailure("Codex CLI is unavailable.")).Inspect(ct);
+            var blocker = hosted ? status.HostedBlocker : status.LocalBlocker;
+            if (blocker is not null || status.Version is null)
+                throw new ValidationFailure(blocker ?? "Codex CLI is unavailable.");
+            if (hosted && (status.HostedModel is null || request.Model != status.HostedModel || status.HostedAuthentication is null))
+                throw new ValidationFailure("Select the explicitly configured hosted model.");
+            codexSettings = new(status.Version, "orion-codex-app-server/1", hosted ? status.HostedAuthentication! : "none",
+                hosted, hosted ? null : status.LocalContextWindow, hosted ? null : status.OllamaOrigin);
+        }
+        var model = hosted ? new LocalModel(request.Model!, null, null) :
+            (await models.List(ct)).SingleOrDefault(m => m.Name == request.Model)
+                ?? throw new ValidationFailure("Select an installed local model.");
+        if (harness == DevelopmentHarness.CodexLocal && !await models.SupportsTools(model.Name, ct))
+            throw new ValidationFailure("Select an installed Ollama model that advertises tool calling.");
         var instructions = request.Instructions?.Trim();
         var timeout = request.TimeoutSeconds ?? 900;
         if (!benchmark && (instructions is not { Length: >= 1 and <= 20000 } || instructions.Contains('\0') || timeout is < 30 or > 3600))
@@ -99,14 +144,16 @@ public sealed class DevelopmentService(OrionDb db, AutomationService queue, Deve
             throw new ValidationFailure("Supply a full 40-character Git commit ID.");
         var commit = await environment.ResolveCommit(repo, revision, ct);
         var images = await environment.ResolveImages(benchmark ? commit : null, ct);
-        var limits = profile?.Limits ?? catalog.CustomLimits;
+        var limits = profile?.Limits ?? (benchmark ? suite.Resources : catalog.CustomLimits);
         var context = profile?.ContextLength ?? catalog.ContextLength;
-        if (context is < 4096 or > 262144 || limits.Cpus is < 1 or > 16 || limits.MemoryMiB is < 1024 or > 16384 ||
-            limits.WorkspaceMiB is < 64 or > 2048 || limits.Pids is < 32 or > 512 || limits.Turns < 1 ||
-            limits.Turns > (profile is null ? 96 : 100) ||
-            limits.OutputTokens is < 256 or > 8192 || limits.OutputTokens > context / 2)
+        if (limits.Cpus is < 1 or > 16 || limits.MemoryMiB is < 1024 or > 16384 ||
+            limits.WorkspaceMiB is < 64 or > 2048 || limits.Pids is < 32 or > 512 ||
+            native && (context is < 4096 or > 262144 || limits.Turns < 1 || limits.Turns > (profile is null ? 96 : 100) ||
+                limits.OutputTokens is < 256 or > 8192 || limits.OutputTokens > context / 2))
             throw new ValidationFailure("The developer context or resource limits are outside supported bounds.");
-        var inference = new InferenceOptions(context, limits.OutputTokens, 0.2, 42, true, Truncate: false, Shift: false);
+        var inference = native ? new InferenceOptions(context, limits.OutputTokens, 0.2, 42, true, Truncate: false, Shift: false) : null;
+        if (!native)
+            limits = limits with { Turns = 0, OutputTokens = 0 };
         Guid? batch = tasks.Length > 1 ? Guid.NewGuid() : null;
         var now = clock.GetUtcNow();
         var verification = benchmark ? suite.Verification : repo.Verification ??
@@ -116,9 +163,12 @@ public sealed class DevelopmentService(OrionDb db, AutomationService queue, Deve
             throw new ValidationFailure("The repository verification configuration is invalid.");
         var runs = tasks.Select((task, index) =>
         {
-            var spec = new DevelopmentSpec(repo.Id, commit, model, images, DevelopmentCatalog.Agent, inference, limits,
+            var spec = new DevelopmentSpec(repo.Id, commit, model, images,
+                codexSettings is null ? DevelopmentCatalog.Agent : $"Codex CLI {codexSettings.Version}", inference, limits,
                 task, benchmark ? suite.Version : null, benchmark ? digest : null, verification, batch,
-                ReadOnly: !benchmark && request.ReadOnly, Profile: profile?.Id);
+                InferenceProvider: hosted ? "OpenAI" : "Ollama", ReadOnly: !benchmark && request.ReadOnly,
+                Profile: !benchmark ? null : native ? profile?.Id : DevelopmentHarness.CodexProfile,
+                Harness: native ? null : harness, Codex: codexSettings);
             var prompt = task is null ? instructions! :
                 $"{task.Instructions}\n\nAcceptance criteria:\n- {string.Join("\n- ", task.Acceptance)}\n\nExpected behaviour: {task.Expected}";
             return AutomationExecution.Develop(task is null ? $"Development · {repo.Name}" : $"{task.Id} · {task.Name}",

@@ -40,15 +40,26 @@ internal static class DevelopmentTools
         function = new
         {
             name = tool.Name, description = tool.Description,
-            parameters = new
-            {
-                type = "object",
-                properties = tool.Arguments.ToDictionary(p => p.Name, Schema),
-                required = tool.Arguments.Where(p => !p.Optional).Select(p => p.Name).ToArray(),
-                additionalProperties = false
-            }
+            parameters = Parameters(tool)
         }
     }).Cast<object>().ToArray();
+
+    public static object[] CodexDefinitions { get; } = Tools.Select(tool => (object)new
+    {
+        type = "function", name = tool.Name, description = tool.Description, inputSchema = Parameters(tool), deferLoading = false
+    }).ToArray();
+
+    private static object Parameters(Tool tool) => new
+    {
+        type = "object", properties = tool.Arguments.ToDictionary(p => p.Name, Schema),
+        required = tool.Arguments.Where(p => !p.Optional).Select(p => p.Name).ToArray(),
+        additionalProperties = false
+    };
+
+    public static Task<ProcessOutput> Execute(IDevelopmentSandbox sandbox, Guid id, DevelopmentToolCall call, CancellationToken ct) =>
+        call.Name == "shell"
+            ? sandbox.Shell(id, call.Arguments.GetProperty("command").GetString()!, ct)
+            : sandbox.EditTool(id, call.Name, call.Arguments, ct);
 
     private static object Schema(Argument argument) => argument.Type == "integer"
         ? new { type = argument.Type, description = argument.Description, minimum = 1, maximum = argument.Limit }

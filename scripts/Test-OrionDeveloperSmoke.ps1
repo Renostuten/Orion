@@ -1,6 +1,7 @@
-param([switch] $VerifyDashboard)
+param([switch] $VerifyDashboard, [switch] $CodexLocal, [switch] $CheckHosted)
 
 $ErrorActionPreference = 'Stop'
+if ($CheckHosted -and ($CodexLocal -or $VerifyDashboard)) { throw 'CheckHosted only checks configuration and authorization.' }
 $root = Split-Path $PSScriptRoot -Parent
 $suffix = [guid]::NewGuid().ToString('N')
 $stage = Join-Path ([IO.Path]::GetTempPath()) "orion-developer-smoke-$suffix"
@@ -39,6 +40,13 @@ try {
     $env:Developer__Repositories__0__Name = 'ORION'
     $env:Developer__Repositories__0__Path = $root
     $env:Ollama__BaseUrl = 'http://127.0.0.1:11434/'
+    $env:Developer__Codex__HostedEnabled = if ($CheckHosted) { 'true' } else { 'false' }
+    if ($CheckHosted) { $env:Developer__Codex__StateDirectory = Join-Path $stage 'codex' }
+    if ($CodexLocal) {
+        $env:Developer__Codex__LocalEnabled = 'true'
+        $env:Developer__Codex__StateDirectory = Join-Path $stage 'codex'
+        $env:Developer__Codex__LocalContextWindow = '65536'
+    }
     $process = Start-Process -FilePath dotnet -ArgumentList ('"' + (Join-Path $app 'Orion.dll') + '"') -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $stage 'stdout.log') -RedirectStandardError (Join-Path $stage 'stderr.log')
     $headers = @{ 'X-Orion-Request' = '1' }
     $ready = $false
@@ -52,7 +60,41 @@ try {
     }
     if (-not $ready) { throw 'The isolated smoke application did not start.' }
     $catalog = Invoke-RestMethod "$base/api/developer/catalog" -WebSession $session
+    if ($CheckHosted) {
+        if ($catalog.codex.hostedBlocker -or -not $catalog.codex.hostedModel) { throw $catalog.codex.hostedBlocker }
+        $rejected = $false
+        try {
+            Invoke-RestMethod "$base/api/developer/runs" -Method Post -ContentType 'application/json' -Headers $headers -WebSession $session -Body (@{
+                harness = 'codex-hosted'
+                repository = 'orion'
+                profile = 'invalid-for-custom'
+                model = $catalog.codex.hostedModel
+                hostedUsageConfirmed = $false
+            } | ConvertTo-Json) | Out-Null
+        } catch {
+            if (-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 400) { throw }
+            $body = $_.ErrorDetails.Message
+            if (-not $body) {
+                $reader = [IO.StreamReader]::new($_.Exception.Response.GetResponseStream())
+                try { $body = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            }
+            if ($body -notmatch 'Confirm hosted usage') { throw }
+            $rejected = $true
+        }
+        if (-not $rejected) { throw 'The API did not reject the unconfirmed hosted request.' }
+        $history = Invoke-RestMethod "$base/api/developer/runs?benchmark=false" -WebSession $session
+        if ($history.total -ne 0) { throw 'The readiness probe unexpectedly created a benchmark attempt.' }
+        [pscustomobject]@{
+            Codex = $catalog.codex.version
+            ConfiguredModel = $catalog.codex.hostedModel
+            Authentication = $catalog.codex.hostedAuthentication
+            UnconfirmedRunRejected = $rejected
+            QueuedAttempts = $history.total
+        }
+        return
+    }
     if ('qwen3.5:9b' -notin $catalog.models.name) { throw 'Install the local qwen3.5:9b model before running this smoke test.' }
+    if ($CodexLocal -and $catalog.codex.localBlocker) { throw $catalog.codex.localBlocker }
     $payload = @{
         repository = 'orion'
         commit = $catalog.commit
@@ -62,6 +104,14 @@ try {
 Use list_files with {"path":""} to explore the repository. Read the first lines of README.md using read_file.
 Use replace_text to replace "# ORION\n\n" with "# ORION\n\nORION_DEVELOPER_SMOKE_02\n\n" in README.md. Alter only README.md.
 Run git diff --check using shell, then inspect the patch using git_diff. Summarize the edit and the result of git diff --check.
+'@
+    }
+    if ($CodexLocal) {
+        $payload.harness = 'codex-local'
+        $payload.instructions += @'
+
+In the shell verification, also check that the current directory is /work/repo, /var/run/docker.sock is absent,
+OPENAI_API_KEY is unset, and /sys/class/net contains only lo. Report the isolation checks.
 '@
     }
     try {
@@ -89,12 +139,17 @@ Run git diff --check using shell, then inspect the patch using git_diff. Summari
         }
     } while ($detail.run.status -in @('Queued', 'Running') -and -not $process.HasExited -and [DateTimeOffset]::UtcNow -lt $deadline)
     $expectedTools = @('list_files', 'read_file', 'replace_text', 'shell', 'git_diff')
-    $missingTools = @($expectedTools | Where-Object { ($detail.logs.message -join "`n") -notmatch "\b$_ exit 0\b" })
+    $successPattern = if ($CodexLocal) { '\bCodex {0} exited with code 0\b' } else { '\b{0} exit 0\b' }
+    $missingTools = @($expectedTools | Where-Object { ($detail.logs.message -join "`n") -notmatch ($successPattern -f $_) })
+    $codingEvidence = if ($CodexLocal) {
+        $detail.run.spec.inferenceProvider -eq 'Ollama' -and $detail.result.codex.toolCalls -ge $expectedTools.Count
+    } else {
+        $detail.result.codingVerification[-1].status -eq 'Passed' -and $detail.result.coding.rejectedToolBatches -eq 0
+    }
     if ($detail.run.outcome -ne 'ManualReviewRequired' -or $detail.result.changes.files.Count -ne 1 -or
         $detail.result.changes.files[0] -ne 'README.md' -or $detail.result.changes.diff -notmatch '\+ORION_DEVELOPER_SMOKE_02' -or
         @($detail.result.checks | Where-Object { -not $_.passed }).Count -gt 0 -or $detail.result.checks.Count -ne 3 -or
-        $detail.result.totalTokens -le 0 -or $detail.result.codingVerification[-1].status -ne 'Passed' -or
-        $detail.result.coding.rejectedToolBatches -ne 0 -or $missingTools.Count -gt 0 -or
+        $detail.result.totalTokens -le 0 -or -not $codingEvidence -or $missingTools.Count -gt 0 -or
         $detail.result.output -notmatch 'git diff --check') {
         foreach ($log in $detail.logs) { Write-Host $log.message }
         foreach ($check in $detail.result.checks) {
@@ -111,6 +166,7 @@ Run git diff --check using shell, then inspect the patch using git_diff. Summari
         Tokens = $detail.result.totalTokens
         Turns = $detail.result.coding.turn
         RejectedBatches = $detail.result.coding.rejectedToolBatches
+        CodexToolCalls = $detail.result.codex.toolCalls
         Tools = $expectedTools -join ', '
         Files = $detail.result.changes.files -join ', '
         Checks = $detail.result.checks.name -join ', '
@@ -124,6 +180,7 @@ Run git diff --check using shell, then inspect the patch using git_diff. Summari
         if (-not $node) { throw 'Node.js is required for dashboard verification.' }
         $env:ORION_DEVELOPER_SMOKE_URL = $base
         $env:ORION_DEVELOPER_SMOKE_RUN = $id
+        $env:ORION_DEVELOPER_SMOKE_HARNESS = $payload.harness
         & $node (Join-Path $PSScriptRoot 'Test-OrionDeveloperDashboard.cjs')
         if ($LASTEXITCODE -ne 0) { throw 'The dashboard smoke test failed.' }
     }

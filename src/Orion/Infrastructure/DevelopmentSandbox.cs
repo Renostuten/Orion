@@ -373,6 +373,8 @@ public sealed class DockerDevelopmentSandbox(IConfiguration config) : IDevelopme
         foreach (var variable in start.Environment.Keys.Where(k => k.StartsWith("DOCKER_", StringComparison.OrdinalIgnoreCase) ||
             k.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase)).ToArray())
             start.Environment.Remove(variable);
+        foreach (var credential in new[] { "ORION_CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN" })
+            start.Environment.Remove(credential);
         start.Environment["GIT_TERMINAL_PROMPT"] = "0";
         foreach (var argument in args)
             start.ArgumentList.Add(argument);

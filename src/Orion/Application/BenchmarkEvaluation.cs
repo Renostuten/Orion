@@ -8,7 +8,7 @@ public enum CodingTermination
 {
     Completed, TurnBudgetExhausted, NoProgress, ModelError, InfrastructureError, Interrupted,
     ContextBudgetExhausted, CodingTimeBudgetExhausted, VerificationFailed, VerificationTimedOut, VerificationInvalidated,
-    VerificationBudgetExhausted, ToolCallsRejected
+    VerificationBudgetExhausted, ToolCallsRejected, ProviderRateLimited, ProviderAuthenticationFailed
 }
 public sealed record WorkspaceChanges(string[] Files, string[] Prohibited, string Diff, bool DiffTruncated,
     string[]? RemovedTestLines = null, string? SnapshotDigest = null);
@@ -20,6 +20,9 @@ public sealed record CodingDiagnostics(int Turn, int RemainingTurns, int Reserve
     int GenerationLimitHits = 0, int ToolFailures = 0, int RepairAttempts = 0, int? MeasuredTurn = null,
     int RejectedToolBatches = 0);
 public sealed record CodingVerification(int Attempt, string Status, VerificationCheck[] Checks);
+public sealed record CodexDiagnostics(int ToolCalls = 0, int ToolFailures = 0, long? CachedInputTokens = null,
+    long? ReasoningOutputTokens = null, long? ReportedContextWindow = null, string? ReportedModel = null,
+    string? ReasoningEffort = null, string? ServiceTier = null);
 public sealed record DevelopmentResult(DevelopmentOutcome? Outcome = null, string? Output = null, WorkspaceChanges? Changes = null,
     VerificationCheck[]? Checks = null, long? InputTokens = null, long? OutputTokens = null, long? TotalTokens = null,
     double? TokensPerSecond = null, long? PeakVramMiB = null, long? PeakSandboxMemoryBytes = null,
@@ -27,15 +30,17 @@ public sealed record DevelopmentResult(DevelopmentOutcome? Outcome = null, strin
     string? ProcessorArchitecture = null, int? LogicalProcessors = null, long? HostMemoryBytes = null,
     string? ReviewReason = null, DevelopmentReview? Review = null, string? Agent = null,
     CodingTermination? CodingTermination = null, string? VerificationSkippedReason = null,
-    CodingDiagnostics? Coding = null, CodingVerification[]? CodingVerification = null);
+    CodingDiagnostics? Coding = null, CodingVerification[]? CodingVerification = null, CodexDiagnostics? Codex = null);
 public sealed record DevelopmentSummary(DevelopmentOutcome? Outcome, int? Files, long? TotalTokens,
     int ChecksPassed, int ChecksTotal, long? PeakVramMiB, long? PeakSandboxMemoryBytes, string? Gpu,
     int? GpuTotalMiB, string? OllamaVersion, int? ActualContextLength, string? ProcessorArchitecture,
-    int? LogicalProcessors, long? HostMemoryBytes, string? Agent = null)
+    int? LogicalProcessors, long? HostMemoryBytes, string? Agent = null, string? VerificationSkippedReason = null,
+    long? CodexContextWindow = null, string? CodexReasoningEffort = null, string? CodexServiceTier = null)
 {
     public static DevelopmentSummary From(DevelopmentResult r) => new(r.Review?.Outcome ?? r.Outcome, r.Changes?.Files.Length, r.TotalTokens,
         r.Checks?.Count(c => c.Passed) ?? 0, r.Checks?.Length ?? 0, r.PeakVramMiB, r.PeakSandboxMemoryBytes,
-        r.Gpu, r.GpuTotalMiB, r.OllamaVersion, r.ActualContextLength, r.ProcessorArchitecture, r.LogicalProcessors, r.HostMemoryBytes, r.Agent);
+        r.Gpu, r.GpuTotalMiB, r.OllamaVersion, r.ActualContextLength, r.ProcessorArchitecture, r.LogicalProcessors, r.HostMemoryBytes,
+        r.Agent, r.VerificationSkippedReason, r.Codex?.ReportedContextWindow, r.Codex?.ReasoningEffort, r.Codex?.ServiceTier);
 }
 
 public static class BenchmarkEvaluation
@@ -45,13 +50,28 @@ public static class BenchmarkEvaluation
         .Concat(task?.Id == "B01" ? changes.RemovedTestLines ?? [] : [])
         .Distinct(StringComparer.Ordinal).ToArray();
 
+    public static string RejectionReason(BenchmarkTask? task, WorkspaceChanges changes)
+    {
+        var paths = Prohibited(task, changes);
+        var listing = string.Join(", ", paths.Take(6).Select(path => path.Length <= 200 ? path : path[..200] + "…"));
+        if (paths.Length > 6)
+            listing += $", and {paths.Length - 6} more";
+        var reason = changes.Prohibited.Length > 0 ? "Workspace capture flagged unsafe paths or filesystem entries." :
+            task?.Id == "B01" ? "B01 permits C# test changes that preserve existing test lines." :
+            "The benchmark permits changes only to eligible source and C# test files.";
+        return $"{reason} Rejected paths include {listing}.";
+    }
+
     public static (DevelopmentOutcome Outcome, string? Reason) Evaluate(BenchmarkTask? task,
         WorkspaceChanges changes, IReadOnlyList<VerificationCheck> checks, CodingTermination termination, bool readOnly = false)
     {
         const string toolRejection = "The coding agent repeatedly sent tool calls that failed validation.";
         readOnly = task is null && readOnly;
         if (Prohibited(task, changes).Length > 0)
-            return (DevelopmentOutcome.Failed, "The submission contains prohibited changes.");
+            return (DevelopmentOutcome.Failed, RejectionReason(task, changes));
+        if (termination is CodingTermination.ProviderRateLimited or CodingTermination.ProviderAuthenticationFailed)
+            return (DevelopmentOutcome.Failed, termination == CodingTermination.ProviderRateLimited
+                ? "The inference provider reported a usage or rate limit." : "Codex could not confirm authentication with the inference provider.");
         if (readOnly && changes.Files.Length != 0)
             return (DevelopmentOutcome.Failed, "The read-only task changed the workspace.");
         if (!readOnly && changes.Files.Length == 0)
