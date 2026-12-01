@@ -1,4 +1,4 @@
-param([switch] $VerifyDashboard, [switch] $CodexLocal, [switch] $CheckHosted)
+param([switch] $VerifyDashboard, [switch] $CodexLocal, [switch] $CheckHosted, [string] $Model = 'qwen3.5:9b')
 
 $ErrorActionPreference = 'Stop'
 if ($CheckHosted -and ($CodexLocal -or $VerifyDashboard)) { throw 'CheckHosted only checks configuration and authorization.' }
@@ -43,6 +43,20 @@ try {
     $env:Developer__Codex__HostedEnabled = if ($CheckHosted) { 'true' } else { 'false' }
     if ($CheckHosted) { $env:Developer__Codex__StateDirectory = Join-Path $stage 'codex' }
     if ($CodexLocal) {
+        $repository = Join-Path $stage 'repo'
+        New-Item -ItemType Directory -Path $repository | Out-Null
+        [IO.File]::WriteAllText((Join-Path $repository 'README.md'), "# Codex Smoke`n`nDisposable development repository.`n")
+        git -C $repository init --quiet
+        if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the disposable repository.' }
+        git -C $repository -c core.autocrlf=false add README.md
+        if ($LASTEXITCODE -ne 0) { throw 'Could not stage the disposable README.' }
+        git -C $repository -c user.name=ORION -c user.email=orion@localhost -c core.hooksPath=/dev/null commit --quiet -m 'Disposable smoke baseline'
+        if ($LASTEXITCODE -ne 0) { throw 'Could not commit the disposable README.' }
+        $commit = git -C $repository rev-parse HEAD
+        if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the disposable smoke commit.' }
+        $env:Developer__Repositories__0__Id = 'codex-smoke'
+        $env:Developer__Repositories__0__Name = 'Codex Smoke'
+        $env:Developer__Repositories__0__Path = $repository
         $env:Developer__Codex__LocalEnabled = 'true'
         $env:Developer__Codex__StateDirectory = Join-Path $stage 'codex'
         $env:Developer__Codex__LocalContextWindow = '65536'
@@ -93,12 +107,12 @@ try {
         }
         return
     }
-    if ('qwen3.5:9b' -notin $catalog.models.name) { throw 'Install the local qwen3.5:9b model before running this smoke test.' }
+    if ($Model -notin $catalog.models.name) { throw "Install the local $Model model before running this smoke test." }
     if ($CodexLocal -and $catalog.codex.localBlocker) { throw $catalog.codex.localBlocker }
     $payload = @{
         repository = 'orion'
         commit = $catalog.commit
-        model = 'qwen3.5:9b'
+        model = $Model
         timeoutSeconds = 360
         instructions = @'
 Use list_files with {"path":""} to explore the repository. Read the first lines of README.md using read_file.
@@ -108,10 +122,15 @@ Run git diff --check using shell, then inspect the patch using git_diff. Summari
     }
     if ($CodexLocal) {
         $payload.harness = 'codex-local'
-        $payload.instructions += @'
-
-In the shell verification, also check that the current directory is /work/repo, /var/run/docker.sock is absent,
-OPENAI_API_KEY is unset, and /sys/class/net contains only lo. Report the isolation checks.
+        $payload.repository = 'codex-smoke'
+        $payload.commit = $commit
+        $payload.instructions = @'
+Give a brief user-facing progress update. Use list_files with {} and read_file for lines 1 through 3 of README.md.
+Use replace_text to replace "# Codex Smoke\n\n" with "# Codex Smoke\n\nORION_DEVELOPER_SMOKE_02\n\n" in README.md. Alter only README.md.
+Call shell with exactly "orion_smoke_missing_command" as an expected-failure probe. Let the exit code propagate, then continue.
+Use shell to run this verification command:
+git diff --check && rg -n '^ORION_DEVELOPER_SMOKE_02$' README.md && test "$PWD" = /work/repo && test ! -e /var/run/docker.sock && test -z "${OPENAI_API_KEY+x}" && test "$(ls /sys/class/net)" = lo
+Inspect the patch using git_diff. In the final answer, summarize the change and report git diff --check and the isolation checks.
 '@
     }
     try {
@@ -133,25 +152,42 @@ OPENAI_API_KEY is unset, and /sys/class/net contains only lo. Report the isolati
         Start-Sleep -Seconds 2
         $detail = Invoke-RestMethod "$base/api/developer/runs/$id" -WebSession $session
         $activity = "$($detail.run.status) / $($detail.run.phase) / $($detail.logs.Count) log entries"
+        if ($CodexLocal) { $activity += " / $($detail.result.codex.toolCalls) tool calls" }
         if ($activity -ne $last) {
             Write-Host $activity
             $last = $activity
         }
     } while ($detail.run.status -in @('Queued', 'Running') -and -not $process.HasExited -and [DateTimeOffset]::UtcNow -lt $deadline)
     $expectedTools = @('list_files', 'read_file', 'replace_text', 'shell', 'git_diff')
-    $successPattern = if ($CodexLocal) { '\bCodex {0} exited with code 0\b' } else { '\b{0} exit 0\b' }
-    $missingTools = @($expectedTools | Where-Object { ($detail.logs.message -join "`n") -notmatch ($successPattern -f $_) })
     $codingEvidence = if ($CodexLocal) {
-        $detail.run.spec.inferenceProvider -eq 'Ollama' -and $detail.result.codex.toolCalls -ge $expectedTools.Count
+        $tools = @($detail.result.codex.activity | ForEach-Object { $_.tool } | Where-Object { $_ })
+        $completedTools = @($tools | Where-Object exitCode -eq 0 | ForEach-Object { $_.name })
+        $missingTools = @($expectedTools | Where-Object { $_ -notin $completedTools })
+        $missingCommand = @($tools | Where-Object { $_.command -eq 'orion_smoke_missing_command' -and $_.exitCode -eq 127 })
+        $read = @($tools | Where-Object { $_.name -eq 'read_file' -and $_.path -eq 'README.md' -and $_.startLine -eq 1 -and $_.endLine -eq 3 })
+        $edit = @($tools | Where-Object { $_.name -eq 'replace_text' -and $_.path -eq 'README.md' })
+        $verification = @($tools | Where-Object {
+            $_.name -eq 'shell' -and $_.exitCode -eq 0 -and $_.stdout -match '\d+:ORION_DEVELOPER_SMOKE_02' -and
+            $_.command -match 'git diff --check' -and $_.command -match '/work/repo' -and
+            $_.command -match '/var/run/docker.sock' -and $_.command -match 'OPENAI_API_KEY' -and $_.command -match '/sys/class/net'
+        })
+        $detail.run.spec.inferenceProvider -eq 'Ollama' -and $detail.result.codex.toolCalls -ge ($expectedTools.Count + 1) -and
+            $detail.result.codex.toolFailures -ge 1 -and $missingCommand.Count -eq 1 -and $missingCommand[0].stderr -match 'not found' -and
+            $read.Count -ge 1 -and $edit.Count -ge 1 -and $verification.Count -ge 1 -and $detail.result.codex.elapsedMs -gt 0 -and
+            $detail.result.codex.workspace.changedFiles -eq 1 -and $detail.result.codingTermination -eq 'Completed'
     } else {
+        $missingTools = @($expectedTools | Where-Object { ($detail.logs.message -join "`n") -notmatch ('\b{0} exit 0\b' -f $_) })
         $detail.result.codingVerification[-1].status -eq 'Passed' -and $detail.result.coding.rejectedToolBatches -eq 0
     }
+    $expectedChecks = if ($CodexLocal) { 0 } else { 3 }
     if ($detail.run.outcome -ne 'ManualReviewRequired' -or $detail.result.changes.files.Count -ne 1 -or
         $detail.result.changes.files[0] -ne 'README.md' -or $detail.result.changes.diff -notmatch '\+ORION_DEVELOPER_SMOKE_02' -or
-        @($detail.result.checks | Where-Object { -not $_.passed }).Count -gt 0 -or $detail.result.checks.Count -ne 3 -or
+        @($detail.result.checks | Where-Object { $_ -and -not $_.passed }).Count -gt 0 -or
+        @($detail.result.checks | Where-Object { $_ }).Count -ne $expectedChecks -or
         $detail.result.totalTokens -le 0 -or -not $codingEvidence -or $missingTools.Count -gt 0 -or
         $detail.result.output -notmatch 'git diff --check') {
         foreach ($log in $detail.logs) { Write-Host $log.message }
+        foreach ($tool in $tools) { Write-Host "#$($tool.call) $($tool.name) $($tool.path) $($tool.command) $($tool.exitCode) $($tool.stderr)" }
         foreach ($check in $detail.result.checks) {
             if (-not $check.passed) { Write-Host $check.output }
         }
@@ -167,6 +203,8 @@ OPENAI_API_KEY is unset, and /sys/class/net contains only lo. Report the isolati
         Turns = $detail.result.coding.turn
         RejectedBatches = $detail.result.coding.rejectedToolBatches
         CodexToolCalls = $detail.result.codex.toolCalls
+        CodexToolFailures = $detail.result.codex.toolFailures
+        CodexElapsedMs = $detail.result.codex.elapsedMs
         Tools = $expectedTools -join ', '
         Files = $detail.result.changes.files -join ', '
         Checks = $detail.result.checks.name -join ', '

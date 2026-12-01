@@ -753,6 +753,108 @@ public sealed class DevelopmentTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CodexPersistsBoundedToolEvidenceAndPublicMessages(bool hosted)
+    {
+        var spec = CodexSpec(hosted) with { Benchmark = null, Verification = [] };
+        var process = CodexFixture(spec, """
+            {"method":"turn/plan/updated","params":{"threadId":"thread","turnId":"turn","explanation":"plan explanation omitted","plan":[{"status":"inProgress","step":"Inspect the README"}]}}
+            {"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"agentMessage","phase":"commentary","text":"I am reading the README. sk-redactthiscredential"}}}
+            {"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"reasoning","text":"private reasoning item"}}}
+            {"method":"item/reasoning/textDelta","params":{"threadId":"thread","turnId":"turn","delta":"private reasoning delta"}}
+            {"id":10,"method":"item/tool/call","params":{"threadId":"thread","turnId":"turn","tool":"read_file","arguments":{"path":"README.md","start_line":8,"end_line":45}}}
+            {"id":11,"method":"item/tool/call","params":{"threadId":"thread","turnId":"turn","tool":"replace_text","arguments":{"path":"README.md","old_text":"original edit body","new_text":"replacement edit body"}}}
+            {"id":12,"method":"item/tool/call","params":{"threadId":"thread","turnId":"turn","tool":"shell","arguments":{"command":"missing_tool"}}}
+            {"id":13,"method":"item/tool/call","params":{"threadId":"thread","turnId":"turn","tool":"shell","arguments":{"command":"API_TOKEN='inline-credential'; printf '%s' \"$API_TOKEN\""}}}
+            {"id":14,"method":"item/tool/call","params":{"threadId":"thread","turnId":"turn","tool":"read_file","arguments":{"path":"README.md","start_line":0,"end_line":1}}}
+            {"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"agentMessage","phase":"final_answer","text":"Finished the investigation.\nAuthorization: Bearer final-credential"}}}
+            {"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}
+            """);
+        var sandbox = new FakeSandbox
+        {
+            ReadOutput = new string('r', 7000) + "\nSource after 6000",
+            ShellResult = command => command == "missing_tool"
+                ? new(127, Encoding.UTF8.GetBytes(new string('b', 17000) + "\nLast build diagnostic"), false,
+                    "missing_tool: not found\nPOSTGRES_PASSWORD=stderr-credential", ErrorTruncated: true)
+                : new(0, Encoding.UTF8.GetBytes("inline-credential"), false, "")
+        };
+        var (_, result, progress) = await Run(new FakeInference(), sandbox, spec, codex: process);
+        var diagnostics = Assert.IsType<CodexDiagnostics>(result.Codex);
+        Assert.Equal(5, diagnostics.ToolCalls);
+        Assert.Equal(2, diagnostics.ToolFailures);
+        Assert.Equal(1, diagnostics.TruncatedToolResponses);
+        Assert.True(diagnostics.ElapsedMs >= 0);
+        var activities = Assert.IsType<CodexActivity[]>(diagnostics.Activity);
+        Assert.Contains(activities, a => a.Kind == "plan" && a.Text!.Contains("Inspect the README"));
+        Assert.Contains(activities, a => a.Kind == "commentary" && a.Text!.Contains("I am reading the README."));
+        var tools = activities.Where(item => item.Tool is not null).Select(item => item.Tool!).ToArray();
+        Assert.Equal(("README.md", 8, 45), (tools[0].Path, tools[0].StartLine, tools[0].EndLine));
+        Assert.True(tools[0].PreviewTruncated);
+        Assert.False(tools[0].ResponseTruncated);
+        Assert.Equal("README.md", tools[1].Path);
+        Assert.Equal("missing_tool", tools[2].Command);
+        Assert.Equal(127, tools[2].ExitCode);
+        Assert.Contains("missing_tool: not found", tools[2].Stderr);
+        Assert.Contains("Last build diagnostic", tools[2].Stdout);
+        Assert.True(tools[2].ResponseTruncated);
+        Assert.Contains("Output hidden", tools[3].Stdout);
+        Assert.Contains("start_line", tools[4].Failure);
+        Assert.StartsWith("Finished the investigation.", result.Output);
+        Assert.Contains(progress, update => update.Result is { } json &&
+            JsonSerializer.Deserialize<DevelopmentResult>(json, DevelopmentCatalog.Json)?.Codex?.Activity?.LastOrDefault()?.Tool
+                is { Call: 3, ExitCode: null });
+        var publishedDiagnostics = progress.Select(update =>
+        {
+            var state = JsonSerializer.Deserialize<DevelopmentResult>(update.Result!, DevelopmentCatalog.Json)!;
+            return JsonSerializer.Serialize(new { state.Codex, state.Output, update.Message }, DevelopmentCatalog.Json);
+        }).ToArray();
+        foreach (var secret in new[] { "redactthiscredential", "inline-credential", "stderr-credential", "final-credential",
+                     "private reasoning", "plan explanation omitted", "original edit body", "replacement edit body" })
+            Assert.DoesNotContain(publishedDiagnostics, update => update.Contains(secret));
+
+        string Reply(int id) => process.Requests.Single(request => request.TryGetProperty("id", out var requestId) &&
+            requestId.GetInt32() == id).GetProperty("result").GetProperty("contentItems")[0].GetProperty("text").GetString()!;
+        Assert.Contains("Source after 6000", Reply(10));
+        Assert.Contains("Last build diagnostic", Reply(12));
+        Assert.Contains("missing_tool: not found", Reply(12));
+        Assert.Contains("[Stderr limited.]", Reply(12));
+        Assert.InRange(Reply(12).Length, 6001, 20150);
+    }
+
+    [Fact]
+    public async Task CodexReportsRepeatedOperationsAndContentChangesWithoutEndingTheTurn()
+    {
+        var spec = CodexSpec() with { Benchmark = null, Verification = [] };
+        var commands = new[] { "inspect", "list", "inspect", "inspect", "edit invalid code first", "edit invalid code second" };
+        var operations = commands.Select((command, i) => JsonSerializer.Serialize(new
+        {
+            id = 10 + i, method = "item/tool/call", @params = new { threadId = "thread", turnId = "turn",
+                tool = "shell", arguments = new { command } }
+        })).Concat(Enumerable.Range(30, 42).Select(i => JsonSerializer.Serialize(new
+        {
+            id = i, method = "item/tool/call", @params = new { threadId = "thread", turnId = "turn",
+                tool = "list_files", arguments = new { } }
+        })));
+        var process = CodexFixture(spec, string.Join('\n', operations) + "\n" + """
+            {"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}
+            """);
+        var clock = new TestClock();
+        var sandbox = new FakeSandbox { ShellOutput = _ => { clock.Advance(TimeSpan.FromSeconds(3)); return "ok"; } };
+        var (_, result, progress) = await Run(new FakeInference(), sandbox, spec, clock: clock, codex: process);
+        Assert.Equal(CodingTermination.Completed, result.CodingTermination);
+        Assert.Equal(commands, sandbox.Commands);
+        var snapshots = progress.Select(p => JsonSerializer.Deserialize<DevelopmentResult>(p.Result!, DevelopmentCatalog.Json)?.Codex).ToArray();
+        Assert.Contains(snapshots, d => d?.Activity?.LastOrDefault()?.Tool is { Call: 4, RecentIdenticalCalls: 3 });
+        Assert.Contains(snapshots, d => d?.Workspace is { AfterToolCall: 4, ChangedFiles: 0, UnchangedSamples: 4 });
+        Assert.Equal(new CodexWorkspaceSample(6, 1, 0), result.Codex!.Workspace);
+        Assert.Equal(48, result.Codex.ToolCalls);
+        Assert.Equal(40, result.Codex.Activity!.Length);
+        Assert.Equal(8, result.Codex.OmittedActivity);
+        Assert.Equal(12, result.Codex.Activity[^1].Tool!.RecentIdenticalCalls);
+    }
+
+    [Theory]
     [InlineData("openai", "[]", "[]")]
     [InlineData("orion_ollama", """[{"environmentId":"local"}]""", "[]")]
     [InlineData("orion_ollama", "[]", """[{"name":"unexpected"}]""")]
@@ -812,7 +914,8 @@ public sealed class DevelopmentTests
         var task = provider.Run(Execution(spec, userCancellation ? 120 : 3), () => Task.CompletedTask, update =>
         {
             progress.Add(update);
-            if (userCancellation && update.Message == "Codex shell exited with code 0.")
+            if (userCancellation && update.Result is { } json &&
+                JsonSerializer.Deserialize<DevelopmentResult>(json, DevelopmentCatalog.Json)?.Codex?.Activity?.LastOrDefault()?.Tool?.ExitCode == 0)
                 cancellation.Cancel();
             return Task.CompletedTask;
         }, cancellation.Token);
@@ -1004,6 +1107,8 @@ public sealed class DevelopmentTests
         public List<string[]> CandidateVerifications { get; } = [];
         public Func<CancellationToken, Task>? BeforeCandidate { get; init; }
         public Func<string, string>? ShellOutput { get; init; }
+        public Func<string, ProcessOutput>? ShellResult { get; init; }
+        public string? ReadOutput { get; init; }
         public int Inspections { get; private set; }
         public bool RevertBeforeCapture { get; init; }
         public bool Frozen { get; private set; }
@@ -1022,14 +1127,14 @@ public sealed class DevelopmentTests
             }
             if (command == "edit prohibited file")
                 files.Add("src/Orion/Program.cs");
-            return Task.FromResult(Output(ShellOutput?.Invoke(command) ?? "shell output"));
+            return Task.FromResult(ShellResult?.Invoke(command) ?? Output(ShellOutput?.Invoke(command) ?? "shell output"));
         }
         public Task<ProcessOutput> EditTool(Guid id, string name, JsonElement arguments, CancellationToken ct)
         {
             Edits.Add((name, arguments));
             if (name == "replace_text")
                 currentEdit = arguments.GetProperty("new_text").GetString()!;
-            return Task.FromResult(Output(name == "replace_text" ? "replaced" : "README.md"));
+            return Task.FromResult(Output(name == "replace_text" ? "replaced" : ReadOutput ?? "README.md"));
         }
         public Task<string> InspectChanges(Guid id, CancellationToken ct)
         {

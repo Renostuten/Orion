@@ -16,6 +16,7 @@ public interface IDevelopmentSandbox : IDevelopmentEnvironment
     Task<ProcessOutput> Shell(Guid id, string command, CancellationToken ct);
     Task<ProcessOutput> EditTool(Guid id, string name, JsonElement arguments, CancellationToken ct);
     Task<string> InspectChanges(Guid id, CancellationToken ct);
+    async Task<string?> ObserveChanges(Guid id, CancellationToken ct) => await InspectChanges(id, ct);
     Task<long?> PeakMemory(Guid id, CancellationToken ct);
     Task Freeze(Guid id, CancellationToken ct);
     Task<string> Capture(Guid id, CancellationToken ct);
@@ -25,9 +26,10 @@ public interface IDevelopmentSandbox : IDevelopmentEnvironment
     Task<bool> Stop(Guid id, CancellationToken ct);
 }
 
-public sealed record ProcessOutput(int ExitCode, byte[] Bytes, bool Truncated, string Error)
+public sealed record ProcessOutput(int ExitCode, byte[] Bytes, bool Truncated, string Error, bool ErrorTruncated = false)
 {
-    public string Output => Encoding.UTF8.GetString(Bytes).Replace("\0", "\uFFFD") + (Truncated ? "\n[Output truncated]" : "");
+    public string Stdout => Encoding.UTF8.GetString(Bytes).Replace("\0", "\uFFFD");
+    public string Output => Stdout + (Truncated ? "\n[Output truncated]" : "");
 }
 
 public sealed class DockerDevelopmentSandbox(IConfiguration config) : IDevelopmentSandbox
@@ -194,7 +196,14 @@ public sealed class DockerDevelopmentSandbox(IConfiguration config) : IDevelopme
     public Task<string> InspectChanges(Guid id, CancellationToken ct) =>
         WithPausedAgent(id, () => Capture(id, "capture", ["timeout", "--kill-after=1s", "10s"], ct), ct);
 
-    private async Task<string> WithPausedAgent(Guid id, Func<Task<string>> action, CancellationToken ct)
+    public Task<string?> ObserveChanges(Guid id, CancellationToken ct) =>
+        WithPausedAgent<string?>(id, async () =>
+        {
+            try { return await Capture(id, "capture", ["timeout", "--kill-after=1s", "3s"], ct); }
+            catch (DevelopmentFailure) { return null; }
+        }, ct);
+
+    private async Task<T> WithPausedAgent<T>(Guid id, Func<Task<T>> action, CancellationToken ct)
     {
         var agent = Name(id, "agent");
         // Compare against the capture container's own baseline while workspace writers are stopped.
@@ -394,7 +403,8 @@ public sealed class DockerDevelopmentSandbox(IConfiguration config) : IDevelopme
         }
         await Task.WhenAll(stdout, stderr, process.WaitForExitAsync(ct));
         var (bytes, truncated) = await stdout;
-        return new(process.ExitCode, bytes, truncated, Encoding.UTF8.GetString((await stderr).Bytes).Replace("\0", "\uFFFD"));
+        var (errorBytes, errorTruncated) = await stderr;
+        return new(process.ExitCode, bytes, truncated, Encoding.UTF8.GetString(errorBytes).Replace("\0", "\uFFFD"), errorTruncated);
     }
 
     private static async Task<(byte[] Bytes, bool Truncated)> Read(Stream source, int limit, CancellationToken ct)

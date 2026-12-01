@@ -54,6 +54,16 @@ Restart ORION with the settings, then open **Developer → Benchmarks → Codex 
 
 For a configuration-only check using the process environment, run `scripts/Test-OrionDeveloperSmoke.ps1 -CheckHosted`. It checks CLI readiness and rejects an unconfirmed hosted request against a disposable database. It submits zero inference turns. For the local end-to-end check, run `scripts/Test-OrionDeveloperSmoke.ps1 -CodexLocal -VerifyDashboard`.
 
+### Inspect a Codex run
+
+**Codex activity** shows the latest 40 events, including tool calls, public commentary and plan updates. Each tool row shows the command or target, requested line range for file reads, elapsed time, and exit status. Open the row for bounded, redacted stdout and stderr. The run also shows calls, failures, elapsed execution time, and token usage when Codex reports it.
+
+Codex receives up to 16,000 characters of stdout and 4,000 of stderr per call, subject to the sandbox's byte caps and each tool's own limits. The dashboard uses shorter previews and indicates which limits were reached. Narrow a search or request fewer source lines to retrieve the rest. For a verbose build, save the output in the container and inspect the relevant lines.
+
+The workspace count is sampled after explicit edits and at most once per two seconds after shell commands. Comparisons account for file contents, so editing the same file again can advance the workspace state while the count stays the same. Three identical operations within the last twelve accepted calls are marked in the activity. Different commands and line ranges are normal during exploration. Repeating the same calls with the same output and unchanged workspace samples is a stronger sign of a stall. The repeat indicator is advisory and existing execution limits still apply.
+
+The agent image includes ripgrep (`rg`), Git, POSIX shell, Bash, standard text utilities, Python 3, .NET, Node, npm, and PostgreSQL tools. For older prepared images, use the ORION `search` tool, `git grep` for tracked files, or `grep`. Run `scripts/Prepare-OrionDeveloper.ps1` to rebuild the local agent image with ripgrep. Codex uses the supplied tools in the offline Linux workspace with repository-relative paths. Git commands inside the workspace use the snapshot's synthetic `HEAD`.
+
 ### Comparing harnesses
 
 The Codex CLI profile enforces the same per-task wall-clock timeout, CPU, RAM, PID and workspace limits as the native benchmarks. It reserves part of the task deadline for independent evaluation. ORION starts one Codex app-server turn, which can contain multiple inference steps. The CLI does not expose equivalent per-generation output and internal turn caps to ORION. These limits are recorded as unsupported. Native context compaction and candidate repair continue to apply to ORION Native. Codex manages its own context and coding loop and submits its patch to the same independent evaluator.

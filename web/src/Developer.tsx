@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import { Badge, Empty, ErrorBox, Pagination, Panel } from './App'
 import { api, date, duration, useData, type Page, type Status } from './api'
 
@@ -33,6 +33,14 @@ type Run = {
   spec: Spec; summary: Summary | null; outcome: Outcome | null;
 }
 type Check = { name: string; passed: boolean; exitCode: number | null; output: string }
+type CodexToolActivity = {
+  call: number; name: string; command: string | null; path: string | null; startLine: number | null; endLine: number | null;
+  recentIdenticalCalls: number; exitCode: number | null; durationMs: number | null; stdout: string | null;
+  stderr: string | null; failure: string | null; responseTruncated: boolean; previewTruncated: boolean;
+}
+type CodexActivity = {
+  sequence: number; elapsedMs: number; kind: string; text: string | null; tool: CodexToolActivity | null;
+}
 type Result = {
   output: string | null; changes: { files: string[]; prohibited: string[]; diff: string; diffTruncated: boolean } | null;
   checks: Check[] | null;
@@ -49,7 +57,9 @@ type Result = {
   codingVerification?: { attempt: number; status: string; checks: Check[] }[] | null;
   codex?: { toolCalls: number; toolFailures: number; cachedInputTokens: number | null;
     reasoningOutputTokens: number | null; reportedContextWindow: number | null; reportedModel: string | null;
-    reasoningEffort: string | null; serviceTier: string | null } | null;
+    reasoningEffort: string | null; serviceTier: string | null; elapsedMs?: number | null;
+    truncatedToolResponses?: number; activity?: CodexActivity[] | null; omittedActivity?: number;
+    workspace?: { afterToolCall: number; changedFiles: number | null; unchangedSamples: number } | null } | null;
   processorArchitecture: string | null; logicalProcessors: number | null; hostMemoryBytes: number | null;
   review: { outcome: Outcome; notes: string; timestamp: string } | null;
 }
@@ -251,12 +261,24 @@ function Inspection({ id, version, path, notify }: { id: string; version: number
   const state = useData<RunDetail>(`/developer/runs/${id}`, version)
   const [error, setError] = useState('')
   const [working, setWorking] = useState(false)
+  const [now, setNow] = useState(Date.now)
+  const running = state?.data?.run.status === 'Running'
+  useEffect(() => {
+    if (!running) return
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [running])
   if (!state?.data) return <Panel title="Execution details" action={<a className="text-link" href={`#${path}`}>Back to tasks</a>}>
     <ErrorBox error={state?.error}/>{!state?.error && <Empty>Loading execution…</Empty>}
   </Panel>
   const { run, instructions, result, logs } = state.data
   const coding = result?.coding
   const codex = run.spec.codex
+  const liveElapsed = running && run.startedAt
+    ? Math.max(result?.codex?.elapsedMs ?? 0, (run.executionDurationMs ?? 0) + now - Date.parse(run.startedAt))
+    : run.executionDurationMs
+  const workspace = result?.codex?.workspace
+  const files = result?.changes?.files.length ?? workspace?.changedFiles
 
   async function cancel(batch?: string) {
     setError('')
@@ -306,7 +328,13 @@ function Inspection({ id, version, path, notify }: { id: string; version: number
           {result?.codex?.reportedContextWindow != null && ` · ${number(result.codex.reportedContextWindow)} reported by Codex`}
           {result?.actualContextLength != null && ` · ${number(result.actualContextLength)} loaded in Ollama`}</dd></div>
         {result?.codex && <>
-          <div><dt>Workspace tools</dt><dd>{result.codex.toolCalls} calls · {result.codex.toolFailures} failures</dd></div>
+          <div><dt>Workspace tools</dt><dd>{result.codex.toolCalls} calls · {result.codex.toolFailures} failures
+            {result.codex.truncatedToolResponses != null && ` · ${result.codex.truncatedToolResponses} truncated responses`}</dd></div>
+          {(workspace || result.changes) && <div><dt>Changed files</dt><dd>{number(files)}
+            {workspace?.afterToolCall ? ` · last live sample after call #${workspace.afterToolCall}` :
+              !result.changes && ' · starting snapshot'}
+            {!!workspace?.unchangedSamples && ` · unchanged across ${workspace.unchangedSamples} consecutive comparisons`}
+          </dd></div>}
           <div><dt>Cached input and reasoning tokens</dt><dd>{number(result.codex.cachedInputTokens)} / {number(result.codex.reasoningOutputTokens)}</dd></div>
           {(result.codex.reasoningEffort || result.codex.serviceTier) && <div><dt>Codex inference settings</dt>
             <dd>{[result.codex.reasoningEffort, result.codex.serviceTier].filter(Boolean).join(' · ')}</dd></div>}
@@ -321,7 +349,7 @@ function Inspection({ id, version, path, notify }: { id: string; version: number
             {!!coding.rejectedToolBatches && ` (${coding.rejectedToolBatches} rejected batches)`} · {coding.repairAttempts} repair attempts</dd></div>
         </>}
         <div><dt>Queued / started / finished</dt><dd>{date(run.queuedAt)} / {date(run.startedAt)} / {date(run.finishedAt)}</dd></div>
-        <div><dt>Execution / time limit</dt><dd>{duration(run.executionDurationMs)} / {duration(run.timeoutSeconds * 1000)}</dd></div>
+        <div><dt>Execution / time limit</dt><dd>{duration(liveElapsed)} / {duration(run.timeoutSeconds * 1000)}</dd></div>
         <div><dt>Input / output / total tokens</dt><dd>{number(result?.inputTokens)} / {number(result?.outputTokens)} / {number(result?.totalTokens)}</dd></div>
         <div><dt>Generation speed</dt><dd>{result?.tokensPerSecond == null ? 'Unavailable' : `${number(result.tokensPerSecond)} tokens/s`}</dd></div>
         <div><dt>Sampled host GPU VRAM peak</dt><dd>{memory(result?.peakVramMiB, 1024)} {result?.gpu && `· ${result.gpu}`}</dd></div>
@@ -331,6 +359,15 @@ function Inspection({ id, version, path, notify }: { id: string; version: number
       <details><summary>Reproducibility metadata</summary><pre>{JSON.stringify({ ...run.spec, agent: result?.agent ?? run.spec.agent, hardware: {
         gpu: result?.gpu, gpuTotalMiB: result?.gpuTotalMiB, hostMemoryBytes: result?.hostMemoryBytes,
         logicalProcessors: result?.logicalProcessors, architecture: result?.processorArchitecture }, timeoutSeconds: run.timeoutSeconds }, null, 2)}</pre></details>
+      {!!result?.codex?.activity?.length && <details open>
+        <summary>Codex activity</summary>
+        {!!result.codex.omittedActivity && <p>{result.codex.omittedActivity} older entries omitted.</p>}
+        <ol className="codex-activity">
+          {result.codex.activity.map(entry => <li key={entry.sequence}>
+            <CodexActivityEntry entry={entry} running={running}/>
+          </li>)}
+        </ol>
+      </details>}
       {result?.output && <details open><summary>Agent output</summary><pre>{result.output}</pre></details>}
       {result?.changes && <details open><summary>Changed files and Git diff</summary>
         <ul>{result.changes.files.map(file => <li key={file}><code>{file}</code></li>)}</ul>
@@ -354,6 +391,36 @@ function Inspection({ id, version, path, notify }: { id: string; version: number
         <li key={index}><time>{date(log.timestamp)}</time><pre>{log.message}</pre></li>)}</ul></details>
     </div>
   </Panel>
+}
+
+function CodexActivityEntry({ entry, running }: { entry: CodexActivity; running: boolean }) {
+  const tool = entry.tool
+  const elapsed = duration(entry.elapsedMs)
+  if (!tool) {
+    const label = entry.kind === 'plan' ? 'Plan update' : entry.kind === 'commentary' ? 'Agent commentary'
+      : entry.kind === 'partialAnswer' ? 'Partial answer' : 'Agent message'
+    return <div><p>{elapsed} · {label}</p><pre>{entry.text}</pre></div>
+  }
+  const firstLine = tool.command?.split('\n', 1)[0]
+  const preview = firstLine && (firstLine.length > 110 ? firstLine.slice(0, 110) + '…' : firstLine)
+  const status = tool.exitCode != null ? `exit ${tool.exitCode}`
+    : tool.failure ? 'failed' : running ? 'running' : 'completion unavailable'
+  return <details>
+    <summary>
+      {elapsed} · #{tool.call} {tool.name}
+      {(preview || tool.path) && <> · <code>{preview || tool.path}</code></>}
+      {tool.startLine != null && ` · lines ${tool.startLine}–${tool.endLine}`}
+      {' · '}{status}
+      {tool.recentIdenticalCalls >= 3 && ` · ${tool.recentIdenticalCalls} identical calls in the last 12 accepted calls`}
+    </summary>
+    {tool.command && <pre>{tool.command}</pre>}
+    {tool.durationMs != null && <p>Tool duration {duration(tool.durationMs)}</p>}
+    {tool.failure && <p>{tool.failure}</p>}
+    {tool.stderr && <><p>Stderr</p><pre>{tool.stderr}</pre></>}
+    {tool.stdout && <><p>Stdout</p><pre>{tool.stdout}</pre></>}
+    {tool.responseTruncated && <p>The tool response sent to Codex was truncated.</p>}
+    {tool.previewTruncated && <p>The dashboard preview was truncated.</p>}
+  </details>
 }
 
 function ReviewForm({ id, notify }: { id: string; notify: (msg: string) => void }) {

@@ -22,7 +22,14 @@ public sealed record CodingDiagnostics(int Turn, int RemainingTurns, int Reserve
 public sealed record CodingVerification(int Attempt, string Status, VerificationCheck[] Checks);
 public sealed record CodexDiagnostics(int ToolCalls = 0, int ToolFailures = 0, long? CachedInputTokens = null,
     long? ReasoningOutputTokens = null, long? ReportedContextWindow = null, string? ReportedModel = null,
-    string? ReasoningEffort = null, string? ServiceTier = null);
+    string? ReasoningEffort = null, string? ServiceTier = null, long? ElapsedMs = null, int TruncatedToolResponses = 0,
+    CodexWorkspaceSample? Workspace = null, CodexActivity[]? Activity = null, int OmittedActivity = 0);
+public sealed record CodexWorkspaceSample(int AfterToolCall, int? ChangedFiles, int UnchangedSamples);
+public sealed record CodexActivity(int Sequence, long ElapsedMs, string Kind, string? Text = null, CodexToolActivity? Tool = null);
+public sealed record CodexToolActivity(int Call, string Name, string? Command = null, string? Path = null,
+    int? StartLine = null, int? EndLine = null, int RecentIdenticalCalls = 0, int? ExitCode = null,
+    long? DurationMs = null, string? Stdout = null, string? Stderr = null, string? Failure = null,
+    bool ResponseTruncated = false, bool PreviewTruncated = false);
 public sealed record DevelopmentResult(DevelopmentOutcome? Outcome = null, string? Output = null, WorkspaceChanges? Changes = null,
     VerificationCheck[]? Checks = null, long? InputTokens = null, long? OutputTokens = null, long? TotalTokens = null,
     double? TokensPerSecond = null, long? PeakVramMiB = null, long? PeakSandboxMemoryBytes = null,

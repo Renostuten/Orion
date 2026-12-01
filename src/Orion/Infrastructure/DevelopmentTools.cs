@@ -30,8 +30,8 @@ internal static class DevelopmentTools
             new("old_text", "string", "Exact text to replace", 10000),
             new("new_text", "string", "Replacement text, empty to delete", 10000, AllowEmpty: true)]),
         new("git_diff", "Inspect changes against HEAD and list untracked files.", [Scope]),
-        new("shell", "Run POSIX shell in the offline repository for builds, tests, new files or other work.",
-            [new("command", "string", "Shell command", 10000)])
+        new("shell", "Run POSIX /bin/sh in the offline Linux repository for builds, tests, new files or other work.",
+            [new("command", "string", "POSIX shell command using repository-relative paths", 10000)])
     ];
 
     public static object[] Definitions { get; } = Tools.Select(tool => new
@@ -60,6 +60,15 @@ internal static class DevelopmentTools
         call.Name == "shell"
             ? sandbox.Shell(id, call.Arguments.GetProperty("command").GetString()!, ct)
             : sandbox.EditTool(id, call.Name, call.Arguments, ct);
+
+    public static bool HasWorkspaceOutputLimit(string tool, string stdout) => tool switch
+    {
+        "read_file" => stdout.Contains(" [Line truncated]", StringComparison.Ordinal),
+        "list_files" or "git_diff" => stdout.Contains("[File list limited.", StringComparison.Ordinal),
+        "search" => stdout.Contains("[Search scan limited.", StringComparison.Ordinal) ||
+            stdout.Contains("[Match limit reached.", StringComparison.Ordinal),
+        _ => false
+    };
 
     private static object Schema(Argument argument) => argument.Type == "integer"
         ? new { type = argument.Type, description = argument.Description, minimum = 1, maximum = argument.Limit }

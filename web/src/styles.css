@@ -154,6 +154,8 @@ pre { color: #abcdf4; font-family: "Cascadia Mono", Consolas, monospace; }
 .developer-metadata dd { margin: 4px 0 0; overflow-wrap: anywhere; }
 .developer-logs { list-style: none; padding: 0; }
 .developer-check { margin-left: 12px; }
+.codex-activity { list-style: none; padding: 0; margin: 4px 0; }
+.codex-activity li { min-width: 0; border-top: 1px solid #223147; padding: 4px 0; overflow-wrap: anywhere; }
 .developer-review { display: grid; gap: 10px; max-width: 480px; margin: 6px 0; }
 .badge-passed { color: var(--mint); background: #16342f; border-color: #245145; }
 .badge-partially-passed, .badge-manual-review-required { color: var(--amber); background: #382e24; border-color: #5a4630; }
